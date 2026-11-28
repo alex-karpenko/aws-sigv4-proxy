@@ -413,13 +413,20 @@ async fn hop_by_hop_headers_are_not_forwarded_upstream() {
 
     let response = send_raw(
         config.listen_on,
-        "GET / HTTP/1.1\r\nHost: client.example\r\nConnection: x-internal\r\nX-Internal: should-be-stripped\r\nProxy-Authorization: secret\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: client.example\r\nConnection: x-internal\r\nX-Internal: should-be-stripped\r\nProxy-Authorization: secret\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
     let captured = recv_captured(&mut requests).await;
-    for name in ["connection", "x-internal", "proxy-authorization", "keep-alive", "te"] {
+    for name in [
+        "connection",
+        "x-internal",
+        "proxy-authorization",
+        "proxy-connection",
+        "keep-alive",
+        "te",
+    ] {
         assert!(
             !captured.parts.headers.contains_key(name),
             "{name} was forwarded upstream"
@@ -438,6 +445,7 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
         &[
             ("connection", "close, x-internal"),
             ("x-internal", "upstream-secret"),
+            ("proxy-connection", "keep-alive"),
             ("keep-alive", "timeout=5"),
             ("x-multi", "one"),
             ("x-multi", "two"),
@@ -452,7 +460,7 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
         .request("GET /first HTTP/1.1\r\nHost: client.example\r\n\r\n")
         .await;
     assert!(first.starts_with("HTTP/1.1 200"), "{first}");
-    for name in ["connection", "x-internal", "keep-alive"] {
+    for name in ["connection", "x-internal", "proxy-connection", "keep-alive"] {
         assert!(header_value(&first, name).is_none(), "{name} was forwarded to client");
     }
     assert_eq!(header_values(&first, "x-multi"), ["one", "two"]);

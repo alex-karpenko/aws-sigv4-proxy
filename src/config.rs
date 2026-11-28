@@ -160,9 +160,11 @@ impl Config {
         let host = self.forward_to.host()?;
         let parts = host.split('.').collect::<Vec<&str>>();
 
-        // Longest suffixes must be checked first: `vpce.amazonaws.com` and
-        // `amazonaws.com.cn` also end with `amazonaws.com`.
+        // Longest suffixes must be checked first: `vpce.amazonaws.com.cn`
+        // also ends with `amazonaws.com.cn`, and `vpce.amazonaws.com` also
+        // ends with `amazonaws.com`.
         let labels = match parts.as_slice() {
+            [.., "vpce", "amazonaws", "com", "cn"] => &parts[..parts.len() - 4],
             [.., "amazonaws", "com", "cn"] => &parts[..parts.len() - 3],
             [.., "vpce", "amazonaws", "com"] => &parts[..parts.len() - 3],
             [.., "amazonaws", "com"] => &parts[..parts.len() - 2],
@@ -242,8 +244,8 @@ pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
     match service {
         // S3 Control and S3 Access Point endpoints sign with S3.
         "s3-control" | "s3-accesspoint" => "s3",
-        // Bedrock Runtime endpoints sign with Bedrock.
-        "bedrock-runtime" => "bedrock",
+        // Bedrock Runtime and Agents endpoints sign with Bedrock.
+        "bedrock-runtime" | "bedrock-agent-runtime" | "bedrock-agent" => "bedrock",
         _ => service,
     }
 }
@@ -378,8 +380,21 @@ mod tests {
         Some("bedrock")
     )]
     #[case(
+        "https://bedrock-agent-runtime.us-east-1.api.aws",
+        "us-east-1",
+        None,
+        Some("bedrock")
+    )]
+    #[case("https://bedrock-agent.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
+    #[case(
         "https://vpce-0123456789abcdef0-01234567.s3.us-east-1.vpce.amazonaws.com",
         "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case(
+        "https://my-bucket.s3.cn-northwest-1.vpce.amazonaws.com.cn",
+        "cn-northwest-1",
         None,
         Some("s3")
     )]
@@ -395,6 +410,12 @@ mod tests {
         "https://bedrock-runtime-fips.us-east-1.api.aws",
         "us-east-1",
         Some("bedrock-runtime-fips"),
+        Some("bedrock")
+    )]
+    #[case(
+        "https://bedrock-agent-runtime.us-east-1.api.aws",
+        "us-east-1",
+        Some("bedrock-agent-runtime"),
         Some("bedrock")
     )]
     #[case(

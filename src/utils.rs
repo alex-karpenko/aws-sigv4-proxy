@@ -158,19 +158,26 @@ mod tests {
         String::from_utf8_lossy(&body).into_owned()
     }
 
+    fn response_body(response: &str) -> &str {
+        response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_else(|| panic!("response has no header terminator: {response}"))
+    }
+
     #[rstest]
-    #[case("GET / HTTP/1.1", "HTTP/1.1 200", "OK")]
-    #[case("GET /health HTTP/1.1", "HTTP/1.1 200", "OK")]
-    #[case("GET /metrics HTTP/1.1", "HTTP/1.1 501", "Not yet implemented")]
-    #[case("POST /health HTTP/1.1", "HTTP/1.1 404", "Not found")]
-    #[case("GET /unknown HTTP/1.1", "HTTP/1.1 404", "Not found")]
+    #[case("GET / HTTP/1.1", "HTTP/1.1 200", "OK\n")]
+    #[case("GET /health HTTP/1.1", "HTTP/1.1 200", "OK\n")]
+    #[case("GET /metrics HTTP/1.1", "HTTP/1.1 501", "Not yet implemented\n")]
+    #[case("POST /health HTTP/1.1", "HTTP/1.1 404", "Not found\n")]
+    #[case("GET /unknown HTTP/1.1", "HTTP/1.1 404", "Not found\n")]
     #[tokio::test]
     async fn utility_routes(#[case] request_line: &str, #[case] status: &str, #[case] body: &str) {
         let (config, _shutdown_tx, handle) = start_utility_listener().await;
 
         let response = request(&config, request_line, "").await;
         assert!(response.starts_with(status), "{response}");
-        assert!(response.contains(body), "{response}");
+        assert_eq!(response_body(&response), body, "{response}");
         let request_id = response
             .lines()
             .find_map(|line| {

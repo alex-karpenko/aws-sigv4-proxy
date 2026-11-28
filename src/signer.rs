@@ -203,6 +203,22 @@ mod tests {
         let sqs_alias = authorization_for("sqs-fips", sqs_url).await;
         assert_eq!(sqs_alias, authorization_for("sqs", sqs_url).await);
         assert!(sqs_alias.contains("/us-east-1/sqs/aws4_request"), "{sqs_alias}");
+
+        let agent_url = "https://bedrock-agent-runtime.us-east-1.api.aws/agents";
+        let agent_alias = authorization_for("bedrock-agent-runtime", agent_url).await;
+        assert_eq!(agent_alias, authorization_for("bedrock", agent_url).await);
+        assert!(agent_alias.contains("/us-east-1/bedrock/aws4_request"), "{agent_alias}");
+
+        let agent_control_url = "https://bedrock-agent.us-east-1.api.aws/agents";
+        let agent_control_alias = authorization_for("bedrock-agent", agent_control_url).await;
+        assert_eq!(
+            agent_control_alias,
+            authorization_for("bedrock", agent_control_url).await
+        );
+        assert!(
+            agent_control_alias.contains("/us-east-1/bedrock/aws4_request"),
+            "{agent_control_alias}"
+        );
     }
 
     #[tokio::test]
