@@ -3,7 +3,7 @@ use aws_config::{AppName, BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::provider::ProvideCredentials;
 use aws_smithy_runtime::client::identity::IdentityCache;
 use clap::Parser;
-use http::Uri;
+use http::{HeaderName, Uri};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -43,6 +43,10 @@ pub struct Config {
     /// Port to respond on health checks and metrics requests
     #[arg(long, short = 'u', default_value_t = DEFAULT_UTILITY_PORT, value_parser = clap::value_parser!(u16).range(1..=65535))]
     pub utility_port: u16,
+
+    /// Header to read and echo the request ID from
+    #[arg(long, default_value = crate::request_id::REQUEST_ID_HEADER, value_parser = crate::request_id::parse_header_name)]
+    pub request_id_header: HeaderName,
 
     /// Proxy connect timeout in seconds
     #[arg(long, default_value_t = DEFAULT_CONNECT_TIMEOUT, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -208,6 +212,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_request_id_header_option() {
+        let config = Config::parse_from([
+            "test",
+            "--forward-to",
+            "http://localhost",
+            "--request-id-header",
+            "X-Correlation-Id",
+        ]);
+        assert_eq!(config.request_id_header, "x-correlation-id");
+
+        let config = Config::parse_from(["test", "--forward-to", "http://localhost"]);
+        assert_eq!(config.request_id_header, crate::request_id::REQUEST_ID_HEADER);
+    }
+
     #[rstest]
     #[case("https://qqq.www.com", "eu-west-1", None, None)]
     #[case("https://ec2.eu-west-1.www.com", "eu-west-1", None, None)]
@@ -240,6 +259,7 @@ mod tests {
             cert: None,
             key: None,
             utility_port: 9090,
+            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
         };
 
         let service = config.get_service(&region);

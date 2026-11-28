@@ -45,6 +45,7 @@ fn metrics() -> anyhow::Result<Response<Full<Bytes>>> {
 pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let addr = SocketAddr::new(cfg.listen_on.ip(), cfg.utility_port);
     let tcp_listener = TcpListener::bind(addr).await?;
+    let request_id_header = cfg.request_id_header.clone();
 
     let task = task::spawn(async move {
         let cloned_rx = rx.clone();
@@ -57,15 +58,17 @@ pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<
                     debug!(from=%addr, "accepted connection");
 
                     let rx = cloned_rx.clone();
+                    let header_name = request_id_header.clone();
                     let io = TokioIo::new(stream);
                     task::spawn(async move {
                         let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                        let service = service_fn(|req: Request<Incoming>| {
-                            let request_id = request_id::from_headers(req.headers());
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let header_name = header_name.clone();
+                            let request_id = request_id::from_headers(req.headers(), &header_name);
                             let span = debug_span!("request", request_id = %request_id);
                             async move {
                                 let mut response = handler(req).await?;
-                                request_id::set_header(&mut response, &request_id);
+                                request_id::set_header(&mut response, &header_name, &request_id);
                                 Ok::<_, anyhow::Error>(response)
                             }
                             .instrument(span)
@@ -126,6 +129,7 @@ mod tests {
             ca: None,
             cert: None,
             key: None,
+            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
         };
 
         let (_shutdown_tx, rx) = watch::channel(false);

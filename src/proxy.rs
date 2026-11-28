@@ -8,7 +8,7 @@ use crate::{
 use aws_credential_types::provider::ProvideCredentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
-    Request, Response, StatusCode, Uri,
+    HeaderName, Request, Response, StatusCode, Uri,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
@@ -42,6 +42,7 @@ pub struct ProxyHandler {
     target_authority: Authority,
     client: HttpsClient,
     request_timeout: Duration,
+    request_id_header: HeaderName,
 }
 
 impl ProxyHandler {
@@ -56,6 +57,7 @@ impl ProxyHandler {
             target_authority: forward_to.authority().unwrap().clone(),
             client,
             request_timeout: Duration::from_secs(config.request_timeout),
+            request_id_header: config.request_id_header.clone(),
         })
     }
 
@@ -136,7 +138,8 @@ impl Service<Request<Incoming>> for ProxyHandler {
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         let handler = self.clone();
         let (parts, body) = req.into_parts();
-        let request_id = request_id::from_headers(&parts.headers);
+        let request_id_header = handler.request_id_header.clone();
+        let request_id = request_id::from_headers(&parts.headers, &request_id_header);
         let span = debug_span!("request", request_id = %request_id);
 
         Box::pin(
@@ -161,7 +164,7 @@ impl Service<Request<Incoming>> for ProxyHandler {
                 .await;
 
                 response.map(|mut response| {
-                    request_id::set_header(&mut response, &request_id);
+                    request_id::set_header(&mut response, &request_id_header, &request_id);
                     response
                 })
             }
@@ -310,6 +313,7 @@ mod tests {
             cert: None,
             key: None,
             utility_port: 9090,
+            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
         }
     }
 
@@ -500,6 +504,38 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         let generated_id = header_value(&response, "x-request-id").expect("request ID header is missing");
         assert!(Uuid::parse_str(&generated_id).is_ok(), "{generated_id}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_custom_request_id_header_is_echoed_in_response() {
+        init().await;
+
+        let upstream_addr = start_echo_upstream();
+        let mut config = get_raw_test_config(
+            format!("http://{upstream_addr}"),
+            Some("s3".to_string()),
+            Some("us-east-1".to_string()),
+        );
+        config.listen_on = free_addr();
+        config.request_id_header = request_id::parse_header_name("X-Correlation-Id").unwrap();
+
+        let (_shutdown_tx, handle) = start_proxy(&config).await;
+
+        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Correlation-Id: custom-id-456\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            header_value(&response, "x-correlation-id").as_deref(),
+            Some("custom-id-456")
+        );
 
         handle.abort();
     }
