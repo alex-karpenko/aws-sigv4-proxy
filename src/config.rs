@@ -127,7 +127,13 @@ impl Config {
     }
 
     pub async fn apply_aws_config(self, aws_config: &SdkConfig) -> anyhow::Result<Self> {
-        let region = self.region.clone().unwrap_or(aws_config.region().unwrap().to_string()); // TODO: Handle AWS config error
+        let region = match &self.region {
+            Some(region) => region.clone(),
+            None => aws_config
+                .region()
+                .ok_or_else(|| Error::msg("unable to determine region from AWS config"))?
+                .to_string(),
+        };
         Ok(Self {
             service: Some(self.get_service(&region)?),
             region: Some(region),
@@ -135,7 +141,7 @@ impl Config {
         })
     }
 
-    fn get_service(&self, region: &String) -> anyhow::Result<String> {
+    fn get_service(&self, region: &str) -> anyhow::Result<String> {
         if let Some(service) = &self.service {
             Ok(service.clone())
         } else if let Some(service) = self.resolve_service_from_url(region) {
@@ -145,23 +151,44 @@ impl Config {
         }
     }
 
-    fn resolve_service_from_url(&self, region: &String) -> Option<String> {
+    /// Resolves the signing service name from an AWS endpoint hostname.
+    ///
+    /// Supported forms include `service.region.amazonaws.com`,
+    /// `region.service.amazonaws.com`, dualstack endpoints, VPC endpoint
+    /// hostnames and the China `amazonaws.com.cn` partition.
+    fn resolve_service_from_url(&self, region: &str) -> Option<String> {
         let host = self.forward_to.host()?;
-
-        // parse aws endpoint
-        // service-code.region-code.amazonaws.com
         let parts = host.split('.').collect::<Vec<&str>>();
-        if parts.len() >= 4 && parts[parts.len() - 1] == "com" && parts[parts.len() - 2] == "amazonaws" {
-            if parts[parts.len() - 3] == region {
-                Some(parts[parts.len() - 4].to_string())
-            } else if parts[parts.len() - 4] == region {
-                Some(parts[parts.len() - 3].to_string())
-            } else {
-                None
-            }
-        } else {
-            None
+
+        // Longest suffixes must be checked first: `vpce.amazonaws.com` and
+        // `amazonaws.com.cn` also end with `amazonaws.com`.
+        let labels = match parts.as_slice() {
+            [.., "amazonaws", "com", "cn"] => &parts[..parts.len() - 3],
+            [.., "vpce", "amazonaws", "com"] => &parts[..parts.len() - 3],
+            [.., "amazonaws", "com"] => &parts[..parts.len() - 2],
+            [.., "api", "aws"] => &parts[..parts.len() - 2],
+            _ => return None,
+        };
+
+        // Dualstack endpoints carry an extra `dualstack` label before the region.
+        let labels = labels
+            .iter()
+            .copied()
+            .filter(|label| *label != "dualstack")
+            .collect::<Vec<_>>();
+
+        let service = match labels.as_slice() {
+            [.., service, region_label] if *region_label == region => *service,
+            [.., region_label, service] if *region_label == region => *service,
+            _ => return None,
+        };
+
+        // VPC endpoint prefixes follow `vpce-<id>` and are not service codes.
+        if service.starts_with("vpce-") {
+            return None;
         }
+
+        Some(service.to_string())
     }
 
     fn parse_listen_on(s: &str) -> Result<SocketAddr, String> {
@@ -181,6 +208,26 @@ impl Config {
         }
 
         Ok(SocketAddr::new(ip, port))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(forward_to: impl Into<String>, service: Option<&str>, region: Option<&str>) -> Self {
+        Self {
+            forward_to: forward_to.into().parse().unwrap(),
+            service: service.map(str::to_owned),
+            region: region.map(str::to_owned),
+            assume_role: None,
+            listen_on: "127.0.0.1:8080".parse().unwrap(),
+            utility_port: DEFAULT_UTILITY_PORT,
+            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            signature_lifetime: None,
+            ca: None,
+            no_verify_ssl: false,
+            cert: None,
+            key: None,
+        }
     }
 }
 
@@ -262,40 +309,75 @@ mod tests {
     #[case("https://ec2.eu-west-1.amazonaws.com", "eu-west-1", None, Some("ec2"))]
     #[case("https://eu-west-1.ec2.amazonaws.com", "eu-west-1", None, Some("ec2"))]
     #[case("https://ec2.eu-central-1.amazonaws.com", "eu-west-1", None, None)]
+    #[case(
+        "https://execute-api.eu-west-1.amazonaws.com",
+        "eu-west-1",
+        None,
+        Some("execute-api")
+    )]
+    #[case("https://s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1", None, Some("s3"))]
+    #[case("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1", None, Some("s3"))]
+    #[case("https://s3.us-east-1.api.aws", "us-east-1", None, Some("s3"))]
+    #[case(
+        "https://vpce-0123456789abcdef0-01234567.s3.us-east-1.vpce.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case("https://s3.dualstack.eu-west-1.amazonaws.com", "us-east-1", None, None)]
     #[case("https://qqq.www.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-west-1.www.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-west-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://eu-west-1.ec2.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-central-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
-    #[tokio::test]
-    async fn test_get_service(
+    fn test_get_service(
         #[case] forward_to: String,
         #[case] region: String,
         #[case] service: Option<&str>,
         #[case] expected: Option<&str>,
     ) {
-        let config = Config {
-            forward_to: forward_to.parse().unwrap(),
-            service: service.map(|s| s.to_string()),
-            region: Some(region.clone()),
-            assume_role: None,
-            listen_on: "127.0.0.1:8080".parse().unwrap(),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            signature_lifetime: None,
-            no_verify_ssl: false,
-            ca: None,
-            cert: None,
-            key: None,
-            utility_port: 9090,
-            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
-        };
+        let config = Config::for_tests(forward_to, service, Some(&region));
 
-        let service = config.get_service(&region);
+        let resolved = config.get_service(&region);
         if let Some(expected) = expected {
-            assert_eq!(service.unwrap(), expected);
+            assert_eq!(resolved.unwrap(), expected);
         } else {
-            assert!(service.is_err());
+            assert!(resolved.is_err());
         }
+    }
+
+    #[rstest]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--listen-on", "127.0.0.1:0"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--listen-on", "[::1]:8080"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--utility-port", "0"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--utility-port", "65536"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--connect-timeout", "0"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--request-timeout", "3601"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--signature-lifetime", "0"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--request-id-header", "invalid header"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--cert", "cert.pem"])]
+    #[case(vec!["test", "--forward-to", "http://localhost", "--key", "key.pem"])]
+    #[case(vec!["test", "--forward-to", "http://"])]
+    fn test_invalid_cli_options(#[case] args: Vec<&str>) {
+        assert!(Config::try_parse_from(args).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_aws_config_reports_missing_region() {
+        let config = Config::for_tests("http://localhost", Some("s3"), None);
+        let aws_config = SdkConfig::builder().build();
+
+        let err = config.apply_aws_config(&aws_config).await.unwrap_err();
+        assert!(err.to_string().contains("region"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn apply_aws_config_fills_region_and_service() {
+        let config = Config::for_tests("https://s3.eu-west-1.amazonaws.com", None, None);
+        let aws_config = SdkConfig::builder().region(Region::new("eu-west-1")).build();
+
+        let config = config.apply_aws_config(&aws_config).await.unwrap();
+        assert_eq!(config.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(config.service.as_deref(), Some("s3"));
     }
 }

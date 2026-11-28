@@ -19,7 +19,7 @@ use hyper::{
     service::Service,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashSet, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     select,
@@ -76,10 +76,28 @@ impl ProxyHandler {
             .build()?;
         debug!(?uri);
 
+        // Hop-by-hop headers must not be forwarded to the upstream: they apply
+        // only to this connection. Names listed in `Connection` are hop-by-hop
+        // as well, per RFC 9110.
+        let connection_tokens = parts
+            .headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .collect::<HashSet<_>>();
         let headers = parts
             .headers
             .iter()
-            .filter(|(n, _v)| *n != http::header::HOST)
+            .filter(|(name, _value)| {
+                let name = name.as_str();
+                name != http::header::HOST.as_str()
+                    && name != http::header::AUTHORIZATION.as_str()
+                    && !is_hop_by_hop(name)
+                    && !connection_tokens.contains(name)
+            })
             .collect::<Vec<_>>();
         debug!(?headers);
 
@@ -121,6 +139,20 @@ impl ProxyHandler {
             }
         }
     }
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 fn error_response(status: StatusCode) -> anyhow::Result<Response<Full<Bytes>>> {
@@ -257,15 +289,9 @@ pub async fn listener(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::{Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT},
-        credentials::CachedCredentialsProvider,
-        tests::LocalStack,
-    };
-    use aws_config::{BehaviorVersion, SdkConfig};
+    use crate::{config::Config, credentials::CachedCredentialsProvider};
+    use aws_config::BehaviorVersion;
     use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-    use aws_sdk_s3::primitives::{ByteStream, SdkBody};
-    use http::Method;
     use rustls::crypto::CryptoProvider;
     use std::{
         io::{Read, Write},
@@ -289,33 +315,8 @@ mod tests {
             .await;
     }
 
-    async fn init_localstack() -> anyhow::Result<SdkConfig> {
-        static INITED: OnceCell<LocalStack> = OnceCell::const_new();
-
-        let stack = INITED
-            .get_or_init(async || LocalStack::new("test", &["sts", "s3", "es"]).await.unwrap())
-            .await;
-
-        Ok(stack.get_aws_config().await)
-    }
-
     fn get_raw_test_config(forward_to: impl Into<String>, service: Option<String>, region: Option<String>) -> Config {
-        Config {
-            forward_to: forward_to.into().parse().unwrap(),
-            service,
-            region,
-            assume_role: None,
-            listen_on: "127.0.0.1:8080".parse().unwrap(),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            signature_lifetime: None,
-            no_verify_ssl: false,
-            ca: None,
-            cert: None,
-            key: None,
-            utility_port: 9090,
-            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
-        }
+        Config::for_tests(forward_to, service.as_deref(), region.as_deref())
     }
 
     fn free_addr() -> SocketAddr {
@@ -380,42 +381,6 @@ mod tests {
             let (header, value) = line.split_once(':')?;
             header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
         })
-    }
-
-    pub async fn get_test_local_config(
-        service: Option<String>,
-        region: Option<String>,
-    ) -> anyhow::Result<(Config, SdkConfig)> {
-        let aws_config = init_localstack().await?;
-        let forward_to = aws_config.endpoint_url().unwrap().to_string();
-        let config = get_raw_test_config(forward_to, service, region);
-        let config = config.apply_aws_config(&aws_config).await?;
-
-        Ok((config, aws_config))
-    }
-
-    async fn setup_test_s3(
-        config: &SdkConfig,
-        bucket_name: &str,
-        key: &str,
-        body: ByteStream,
-    ) -> anyhow::Result<aws_sdk_s3::Client> {
-        let s3_client_config: aws_sdk_s3::Config = aws_sdk_s3::Config::from(config)
-            .to_builder()
-            .force_path_style(true)
-            .build();
-        let client = aws_sdk_s3::Client::from_conf(s3_client_config);
-
-        client.create_bucket().bucket(bucket_name).send().await?;
-        client
-            .put_object()
-            .bucket(bucket_name)
-            .key(key)
-            .body(body)
-            .send()
-            .await?;
-
-        Ok(client)
     }
 
     #[tokio::test]
@@ -544,40 +509,5 @@ mod tests {
         );
 
         handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_s3_get_local() {
-        const BUCKET_NAME: &str = "test-bucket";
-        const FILE_NAME: &str = "some-file-name";
-
-        init().await;
-
-        let (config, aws_config) = get_test_local_config(Some("s3".to_string()), None).await.unwrap();
-        let provider = config.get_credentials_provider(&aws_config).await;
-        let credentials_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
-
-        let endpoint = aws_config.endpoint_url().unwrap();
-        let body = ByteStream::new(SdkBody::from("test-body"));
-        let _s3_client = setup_test_s3(&aws_config, BUCKET_NAME, FILE_NAME, body).await.unwrap();
-
-        let (parts, body) = http::Request::builder()
-            .uri(format!("{endpoint}/{BUCKET_NAME}/{FILE_NAME}"))
-            .method(Method::GET)
-            .body(Bytes::default())
-            .unwrap()
-            .into_parts();
-
-        let proxy = ProxyHandler::new(&config, credentials_provider).unwrap();
-        let resp = proxy.handle(parts, body).await.unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let (parts, body) = resp.into_parts();
-        assert_eq!(parts.status, 200);
-
-        let bytes = body.collect().await.unwrap().to_bytes();
-        assert!(!bytes.is_empty());
-
-        assert_eq!(bytes, "test-body");
     }
 }

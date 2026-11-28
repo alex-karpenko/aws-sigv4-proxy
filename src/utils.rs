@@ -98,7 +98,8 @@ pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT};
+    use crate::config::Config;
+    use rstest::rstest;
     use std::{net::SocketAddr, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -112,35 +113,23 @@ mod tests {
         listener.local_addr().unwrap()
     }
 
-    #[tokio::test]
-    async fn test_utility_request_id_is_echoed_in_response() {
+    async fn start_utility_listener() -> (Config, watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
         let utility_port = free_addr().port();
-        let config = Config {
-            forward_to: "http://localhost".parse().unwrap(),
-            service: None,
-            region: None,
-            assume_role: None,
-            listen_on: "127.0.0.1:8080".parse().unwrap(),
-            utility_port,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            signature_lifetime: None,
-            no_verify_ssl: false,
-            ca: None,
-            cert: None,
-            key: None,
-            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
-        };
+        let mut config = Config::for_tests("http://localhost", None, None);
+        config.utility_port = utility_port;
 
-        let (_shutdown_tx, rx) = watch::channel(false);
+        let (shutdown_tx, rx) = watch::channel(false);
         let handle = listener(&config, rx).await.unwrap();
+        (config, shutdown_tx, handle)
+    }
 
-        let mut stream = TcpStream::connect(SocketAddr::new(config.listen_on.ip(), utility_port))
+    async fn request(config: &Config, request_line: &str, extra_headers: &str) -> String {
+        let mut stream = TcpStream::connect(SocketAddr::new(config.listen_on.ip(), config.utility_port))
             .await
             .unwrap();
         stream
             .write_all(
-                b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: utility-request-123\r\nConnection: close\r\n\r\n",
+                format!("{request_line}\r\nHost: localhost\r\n{extra_headers}Connection: close\r\n\r\n").as_bytes(),
             )
             .await
             .unwrap();
@@ -150,7 +139,40 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let response = String::from_utf8_lossy(&body);
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    #[rstest]
+    #[case("GET / HTTP/1.1", "HTTP/1.1 200", "OK")]
+    #[case("GET /health HTTP/1.1", "HTTP/1.1 200", "OK")]
+    #[case("GET /metrics HTTP/1.1", "HTTP/1.1 501", "Not yet implemented")]
+    #[case("POST /health HTTP/1.1", "HTTP/1.1 404", "Not found")]
+    #[case("GET /unknown HTTP/1.1", "HTTP/1.1 404", "Not found")]
+    #[tokio::test]
+    async fn utility_routes(#[case] request_line: &str, #[case] status: &str, #[case] body: &str) {
+        let (config, _shutdown_tx, handle) = start_utility_listener().await;
+
+        let response = request(&config, request_line, "").await;
+        assert!(response.starts_with(status), "{response}");
+        assert!(response.contains(body), "{response}");
+        let request_id = response
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-request-id")
+                    .then(|| value.trim().to_owned())
+            })
+            .expect("request ID header is missing");
+        assert!(uuid::Uuid::parse_str(&request_id).is_ok(), "{request_id}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_utility_request_id_is_echoed_in_response() {
+        let (config, _shutdown_tx, handle) = start_utility_listener().await;
+
+        let response = request(&config, "GET /health HTTP/1.1", "X-Request-Id: utility-request-123\r\n").await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(
             response

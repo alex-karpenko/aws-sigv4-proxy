@@ -32,14 +32,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Check
-        run: cargo build
-
       - name: Build
-        run: cargo build
+        run: cargo build --all-targets
 
       - name: Test
-        run: cargo test
+        # Plain cargo test includes the LocalStack service matrix; GitHub runners
+        # provide the Docker daemon used by testcontainers.
+        run: cargo test --all-targets
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_CONFIG_FILE: /dev/null
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
 
   docker-test:
     runs-on: ubuntu-latest

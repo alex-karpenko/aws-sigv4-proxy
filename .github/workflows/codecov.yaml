@@ -25,10 +25,15 @@ jobs:
           rustup override set stable
 
       - name: Test
+        # Plain cargo test includes the LocalStack service matrix; ubuntu-latest
+        # provides the Docker daemon used by testcontainers.
         env:
           CI: true
           RUSTFLAGS: -Cinstrument-coverage
           LLVM_PROFILE_FILE: asw-sigv4-proxy-%p-%m.profraw
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_CONFIG_FILE: /dev/null
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
         run: |
           cargo build
           cargo test

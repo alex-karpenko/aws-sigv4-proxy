@@ -15,6 +15,8 @@ pub struct ProxySigner {
     region: String,
     credentials_provider: Arc<CachedCredentialsProvider>,
     signing_settings: SigningSettings,
+    /// Fixed signing time used by tests; production always uses `SystemTime::now()`.
+    fixed_time: Option<SystemTime>,
 }
 
 impl ProxySigner {
@@ -32,18 +34,26 @@ impl ProxySigner {
             region,
             credentials_provider: Arc::new(credentials_provider),
             signing_settings,
+            fixed_time: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_fixed_time(mut self, time: SystemTime) -> Self {
+        self.fixed_time = Some(time);
+        self
     }
 
     pub async fn sign(&self, req: SignableRequest<'_>) -> anyhow::Result<SigningInstructions> {
         let identity = self.credentials_provider.resolve_identity().await?;
         debug!(expiry = ?identity.expiration(), "resolved signing identity");
 
+        let time = self.fixed_time.unwrap_or_else(SystemTime::now);
         let params = v4::SigningParams::builder()
             .identity(&identity)
             .region(&self.region)
             .name(&self.service)
-            .time(SystemTime::now())
+            .time(time)
             .settings(self.signing_settings.clone())
             .build()?
             .into();
@@ -65,7 +75,6 @@ mod tests {
     use aws_smithy_async::{rt::sleep::TokioSleep, test_util::ManualTimeSource, time::SharedTimeSource};
     use aws_smithy_runtime::client::identity::IdentityCache;
     use aws_smithy_runtime_api::shared::IntoShared;
-    use clap::Parser;
     use std::{
         sync::{
             Arc,
@@ -73,6 +82,137 @@ mod tests {
         },
         time::SystemTime,
     };
+
+    fn fixed_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    async fn aws_config_with_provider(
+        provider: SharedCredentialsProvider,
+        time_source: SharedTimeSource,
+    ) -> aws_config::SdkConfig {
+        aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(provider)
+            .time_source(time_source)
+            .sleep_impl(TokioSleep::new())
+            .identity_cache(
+                IdentityCache::lazy()
+                    .buffer_time(Duration::from_secs(60))
+                    .load_timeout(Duration::from_secs(30))
+                    .build(),
+            )
+            .load()
+            .await
+    }
+
+    async fn signer_with_static_credentials(
+        service: &str,
+        region: &str,
+        signature_lifetime: Option<u64>,
+    ) -> ProxySigner {
+        let provider = SharedCredentialsProvider::new(Credentials::new(
+            "AKIDEXAMPLE",
+            "secret",
+            None,
+            Some(fixed_time() + Duration::from_secs(3600)),
+            "test",
+        ));
+        let aws_config =
+            aws_config_with_provider(provider.clone(), ManualTimeSource::new(fixed_time()).into_shared()).await;
+        let mut config = Config::for_tests("https://s3.us-east-1.amazonaws.com", Some(service), Some(region));
+        config.signature_lifetime = signature_lifetime;
+
+        ProxySigner::new(&config, CachedCredentialsProvider::new(&aws_config, provider).unwrap())
+            .with_fixed_time(fixed_time())
+    }
+
+    async fn signature_headers(signer: &ProxySigner) -> Vec<(String, String)> {
+        let instructions = signer
+            .sign(
+                SignableRequest::new(
+                    "PUT",
+                    "https://s3.us-east-1.amazonaws.com/bucket/key?versionId=1",
+                    [
+                        ("content-type", "application/octet-stream"),
+                        ("x-amz-meta-test", "value"),
+                    ]
+                    .into_iter(),
+                    SignableBody::Bytes(b"payload"),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        instructions
+            .headers()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+            .collect()
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[tokio::test]
+    async fn produces_expected_sigv4_headers() {
+        let signer = signer_with_static_credentials("s3", "us-east-1", None).await;
+        let headers = signature_headers(&signer).await;
+
+        assert_eq!(header(&headers, "x-amz-date"), Some("20231114T221320Z"));
+        assert_eq!(
+            header(&headers, "x-amz-content-sha256"),
+            Some("239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5")
+        );
+
+        let authorization = header(&headers, "authorization").expect("authorization header is missing");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20231114/us-east-1/s3/aws4_request,"),
+            "{authorization}"
+        );
+        assert!(
+            authorization.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-test,"),
+            "{authorization}"
+        );
+        assert!(!authorization.to_ascii_lowercase().contains("authorization"));
+        assert_eq!(
+            authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20231114/us-east-1/s3/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-test, \
+             Signature=90903cad67778a3cc4d5f923c82c0acfdb1aaca08e6f4fbe6b3e88b63a334827"
+        );
+
+        // `expires_in` is only honored by presigning; header signing must not add X-Amz-Expires.
+        assert!(header(&headers, "x-amz-expires").is_none());
+    }
+
+    #[tokio::test]
+    async fn signature_lifetime_does_not_change_header_signing() {
+        let without_lifetime = signature_headers(&signer_with_static_credentials("s3", "us-east-1", None).await).await;
+        let with_lifetime =
+            signature_headers(&signer_with_static_credentials("s3", "us-east-1", Some(120)).await).await;
+
+        assert_eq!(
+            header(&without_lifetime, "authorization"),
+            header(&with_lifetime, "authorization")
+        );
+        assert!(header(&with_lifetime, "x-amz-expires").is_none());
+    }
+
+    #[tokio::test]
+    async fn uses_configured_service_and_region_in_credential_scope() {
+        let signer = signer_with_static_credentials("execute-api", "eu-west-1", None).await;
+        let headers = signature_headers(&signer).await;
+        let authorization = header(&headers, "authorization").unwrap();
+
+        assert!(
+            authorization.contains("/eu-west-1/execute-api/aws4_request"),
+            "{authorization}"
+        );
+    }
 
     #[tokio::test]
     async fn signs_requests_through_the_identity_cache() {
@@ -99,27 +239,8 @@ mod tests {
                 }
             }
         }));
-        let aws_config = aws_config::defaults(BehaviorVersion::latest())
-            .credentials_provider(provider.clone())
-            .time_source(shared_time_source)
-            .sleep_impl(TokioSleep::new())
-            .identity_cache(
-                IdentityCache::lazy()
-                    .buffer_time(Duration::from_secs(60))
-                    .load_timeout(Duration::from_secs(30))
-                    .build(),
-            )
-            .load()
-            .await;
-        let config = Config::parse_from([
-            "test",
-            "--forward-to",
-            "https://s3.us-east-1.amazonaws.com",
-            "--service",
-            "s3",
-            "--region",
-            "us-east-1",
-        ]);
+        let aws_config = aws_config_with_provider(provider.clone(), shared_time_source).await;
+        let config = Config::for_tests("https://s3.us-east-1.amazonaws.com", Some("s3"), Some("us-east-1"));
         let signer = ProxySigner::new(&config, CachedCredentialsProvider::new(&aws_config, provider).unwrap());
 
         let sign = || {

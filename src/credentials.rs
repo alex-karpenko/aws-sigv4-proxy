@@ -104,6 +104,7 @@ mod tests {
         },
         time::{Duration, SystemTime},
     };
+    use tokio::task::JoinSet;
 
     #[derive(Debug)]
     struct ProviderDetail;
@@ -232,6 +233,83 @@ mod tests {
         timeout.allow_progress();
 
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn new_reports_missing_aws_config_components() {
+        let (time_source, _sleep_impl) = tick_advance_time_and_sleep();
+        let provider = SharedCredentialsProvider::new(Credentials::new("key", "secret", None, None, "test"));
+
+        let config = SdkConfig::builder().build();
+        let err = CachedCredentialsProvider::new(&config, provider.clone()).unwrap_err();
+        assert!(err.to_string().contains("identity cache"), "{err:#}");
+
+        let config = SdkConfig::builder()
+            .identity_cache(IdentityCache::lazy().build())
+            .build();
+        let err = CachedCredentialsProvider::new(&config, provider.clone()).unwrap_err();
+        assert!(err.to_string().contains("time source"), "{err:#}");
+
+        let config = SdkConfig::builder()
+            .identity_cache(IdentityCache::lazy().build())
+            .time_source(time_source)
+            .build();
+        let err = CachedCredentialsProvider::new(&config, provider).unwrap_err();
+        assert!(err.to_string().contains("sleep"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_resolutions_share_single_provider_call() {
+        let (time_source, sleep_impl) = tick_advance_time_and_sleep();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = counted_provider(
+            calls.clone(),
+            time_source.clone().into_shared(),
+            Duration::from_secs(600),
+        )
+        .await;
+        let cached = Arc::new(cached_provider(time_source.into_shared(), sleep_impl.into_shared(), provider).await);
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..10 {
+            let cached = cached.clone();
+            tasks.spawn(async move { cached.resolve_identity().await.unwrap() });
+        }
+        let identities = tasks.join_all().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            identities
+                .iter()
+                .all(|identity| { identity.data::<Credentials>().unwrap().access_key_id() == "key-1" })
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_without_expiry_are_cached_until_default_expiration() {
+        let (time_source, sleep_impl) = tick_advance_time_and_sleep();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Credentials::new("key", "secret", None, None, "test"))
+                }
+            }
+        }));
+        let cached = cached_provider(time_source.clone().into_shared(), sleep_impl.into_shared(), provider).await;
+
+        cached.resolve_identity().await.unwrap();
+        time_source.tick(Duration::from_secs(13 * 60)).await;
+        cached.resolve_identity().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The SDK's 15-minute default expiration minus the 60-second buffer.
+        time_source.tick(Duration::from_secs(2 * 60)).await;
+        cached.resolve_identity().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

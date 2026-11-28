@@ -1,4 +1,5 @@
 use crate::config::Config;
+use anyhow::bail;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_rustls::HttpsConnectorBuilder;
@@ -60,6 +61,9 @@ fn get_dangerous_tls_config() -> ClientConfig {
 
 fn get_custom_ca_tls_config(ca: &PathBuf) -> anyhow::Result<ClientConfig> {
     let ca = CertificateDer::pem_file_iter(ca)?.collect::<Result<Vec<_>, _>>()?;
+    if ca.is_empty() {
+        bail!("custom CA bundle contains no certificates");
+    }
     let mut store = RootCertStore::empty();
     for cert in ca {
         store.add(cert)?;

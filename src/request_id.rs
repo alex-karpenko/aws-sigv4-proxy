@@ -78,4 +78,37 @@ mod tests {
 
         assert_eq!(response.headers()[REQUEST_ID_HEADER], "client-id-123");
     }
+
+    #[test]
+    fn replaces_existing_response_header() {
+        let mut response = Response::new(());
+        response
+            .headers_mut()
+            .insert(default_header(), "stale-id".parse().unwrap());
+
+        set_header(&mut response, &default_header(), "fresh-id");
+
+        assert_eq!(response.headers()[REQUEST_ID_HEADER], "fresh-id");
+    }
+
+    #[test]
+    fn invalid_request_id_is_not_written_to_response() {
+        let mut response = Response::new(());
+        response
+            .headers_mut()
+            .insert(default_header(), "original-id".parse().unwrap());
+
+        set_header(&mut response, &default_header(), "invalid\nvalue");
+
+        assert_eq!(response.headers()[REQUEST_ID_HEADER], "original-id");
+    }
+
+    #[test]
+    fn uses_first_value_when_header_is_repeated() {
+        let mut headers = HeaderMap::new();
+        headers.append(default_header(), "first-id".parse().unwrap());
+        headers.append(default_header(), "second-id".parse().unwrap());
+
+        assert_eq!(from_headers(&headers, &default_header()), "first-id");
+    }
 }
