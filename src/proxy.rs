@@ -115,6 +115,7 @@ impl ProxyHandler {
         debug!(?headers);
 
         let method = parts.method;
+        let is_head_request = method == http::Method::HEAD;
         let signable_request = SignableRequest::new(
             method.as_str(),
             uri.to_string(),
@@ -143,14 +144,18 @@ impl ProxyHandler {
 
             // The same caveat applies to responses: only `chunked` framing is
             // decoded by Hyper. Compressed bytes must not be relabelled as the
-            // identity body.
-            let codings = remaining_transfer_codings(&parts.headers);
-            if !codings.is_empty() {
-                warn!(?codings, "Rejecting upstream response with unsupported transfer coding");
-                return error_response_with_body(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("unsupported upstream transfer coding: {}", codings.join(", ")),
-                );
+            // identity body. HEAD and 304 responses carry no body, so their
+            // transfer codings merely describe the corresponding GET and are
+            // safe to drop along with the hop-by-hop header.
+            if !is_head_request && parts.status != StatusCode::NOT_MODIFIED {
+                let codings = remaining_transfer_codings(&parts.headers);
+                if !codings.is_empty() {
+                    warn!(?codings, "Rejecting upstream response with unsupported transfer coding");
+                    return error_response_with_body(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("unsupported upstream transfer coding: {}", codings.join(", ")),
+                    );
+                }
             }
 
             let bytes = body.collect().await?.to_bytes();

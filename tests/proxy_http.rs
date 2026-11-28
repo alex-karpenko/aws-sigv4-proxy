@@ -214,6 +214,54 @@ async fn unsupported_response_transfer_coding_is_rejected() {
 }
 
 #[tokio::test]
+async fn conditional_get_preserves_304_with_residual_transfer_coding() {
+    let upstream = start_raw_upstream(
+        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
+    );
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "GET /bucket/key HTTP/1.1\r\nHost: client.example\r\nIf-None-Match: \"v1\"\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 304"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("etag: \"v1\""), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("transfer-encoding"),
+        "{response}"
+    );
+    assert!(response.ends_with("\r\n\r\n"), "{response}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn head_response_with_residual_transfer_coding_is_preserved() {
+    let upstream = start_raw_upstream(
+        "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
+    );
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "HEAD /bucket/key HTTP/1.1\r\nHost: client.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("etag: \"v2\""), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("transfer-encoding"),
+        "{response}"
+    );
+    assert!(response.ends_with("\r\n\r\n"), "{response}");
+
+    handle.abort();
+}
+
+#[tokio::test]
 async fn proxy_signature_validates_over_the_forwarded_request() {
     let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
     let config = test_config(format!("http://{upstream}"));
