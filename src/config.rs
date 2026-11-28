@@ -164,6 +164,7 @@ impl Config {
         // also ends with `amazonaws.com.cn`, and `vpce.amazonaws.com` also
         // ends with `amazonaws.com`.
         let labels = match parts.as_slice() {
+            [.., "api", "amazonwebservices", "com", "cn"] => &parts[..parts.len() - 4],
             [.., "vpce", "amazonaws", "com", "cn"] => &parts[..parts.len() - 4],
             [.., "amazonaws", "com", "cn"] => &parts[..parts.len() - 3],
             [.., "vpce", "amazonaws", "com"] => &parts[..parts.len() - 3],
@@ -246,6 +247,12 @@ pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
         "s3-control" | "s3-accesspoint" => "s3",
         // Bedrock Runtime and Agents endpoints sign with Bedrock.
         "bedrock-runtime" | "bedrock-agent-runtime" | "bedrock-agent" => "bedrock",
+        // AWS service models map these endpoint prefixes to different signing
+        // names: SES (`email`), AppConfig (`appconfigdata`), and DynamoDB
+        // (`streams-dynamodb`) respectively.
+        "email" => "ses",
+        "appconfigdata" => "appconfig",
+        "streams-dynamodb" => "dynamodb",
         _ => service,
     }
 }
@@ -386,6 +393,15 @@ mod tests {
         Some("bedrock")
     )]
     #[case("https://bedrock-agent.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
+    #[case("https://email.us-east-1.api.aws", "us-east-1", None, Some("ses"))]
+    #[case("https://appconfigdata.us-east-1.api.aws", "us-east-1", None, Some("appconfig"))]
+    #[case("https://streams-dynamodb.us-east-1.api.aws", "us-east-1", None, Some("dynamodb"))]
+    #[case(
+        "https://sts.cn-north-1.api.amazonwebservices.com.cn",
+        "cn-north-1",
+        None,
+        Some("sts")
+    )]
     #[case(
         "https://vpce-0123456789abcdef0-01234567.s3.us-east-1.vpce.amazonaws.com",
         "us-east-1",
@@ -417,6 +433,15 @@ mod tests {
         "us-east-1",
         Some("bedrock-agent-runtime"),
         Some("bedrock")
+    )]
+    #[case("https://qqq.www.com", "us-east-1", Some("email"), Some("ses"))]
+    #[case("https://qqq.www.com", "us-east-1", Some("appconfigdata"), Some("appconfig"))]
+    #[case("https://qqq.www.com", "us-east-1", Some("streams-dynamodb"), Some("dynamodb"))]
+    #[case(
+        "https://sts.cn-north-1.amazonaws.com.cn",
+        "cn-north-1",
+        Some("sts-fips"),
+        Some("sts")
     )]
     #[case(
         "https://123456789012.s3-control.dualstack.us-east-1.amazonaws.com",

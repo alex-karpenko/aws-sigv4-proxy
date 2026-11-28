@@ -28,14 +28,9 @@ pub struct CapturedRequest {
     pub body: Bytes,
 }
 
-pub fn free_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
-
 pub fn test_config(forward_to: impl Into<String>) -> Config {
     let forward_to = forward_to.into();
-    let mut config = Config::parse_from([
+    Config::parse_from([
         "test",
         "--forward-to",
         forward_to.as_str(),
@@ -43,27 +38,30 @@ pub fn test_config(forward_to: impl Into<String>) -> Config {
         "s3",
         "--region",
         "us-east-1",
-    ]);
-    config.listen_on = free_addr();
-    config
+    ])
 }
 
-pub async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
+pub async fn start_proxy(config: &mut Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
     let provider = SharedCredentialsProvider::new(Credentials::new("test", "test", None, None, "test"));
     start_proxy_with_provider(config, provider).await
 }
 
 pub async fn start_proxy_with_provider(
-    config: &Config,
+    config: &mut Config,
     provider: SharedCredentialsProvider,
 ) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
+    // Reserve the port before awaiting AWS configuration loading; otherwise
+    // parallel tests can receive the same ephemeral port and collide.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.listen_on = tcp_listener.local_addr().unwrap();
+
     let aws_config = aws_config::defaults(BehaviorVersion::latest())
         .credentials_provider(provider.clone())
         .load()
         .await;
     let credentials_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handle = proxy::listener(config, credentials_provider, shutdown_rx)
+    let handle = proxy::listener_with_tcp_listener(config, credentials_provider, shutdown_rx, tcp_listener)
         .await
         .unwrap();
     (shutdown_tx, handle)
@@ -251,6 +249,34 @@ pub async fn start_signature_validating_upstream() -> (
         Ok(SystemTime::try_from(DateTime::from_str(&iso, Format::DateTime)?)?)
     }
 
+    /// Mirrors S3's SigV4 canonicalization: encode raw path bytes once while
+    /// preserving existing escapes and `/` separators.
+    fn canonical_s3_path(path: &str) -> String {
+        let bytes = path.as_bytes();
+        let mut encoded = String::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'/' || byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(byte as char);
+                index += 1;
+            } else if byte == b'%'
+                && index + 2 < bytes.len()
+                && bytes[index + 1].is_ascii_hexdigit()
+                && bytes[index + 2].is_ascii_hexdigit()
+            {
+                encoded.push('%');
+                encoded.push(bytes[index + 1] as char);
+                encoded.push(bytes[index + 2] as char);
+                index += 3;
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+                index += 1;
+            }
+        }
+        encoded
+    }
+
     /// Returns the recomputed payload checksum when the signature matches.
     fn signature_is_valid(parts: &Parts, body: &[u8]) -> Option<String> {
         let authorization = parts
@@ -279,7 +305,7 @@ pub async fn start_signature_validating_upstream() -> (
         let mut settings = SigningSettings::default();
         settings.expires_in = Some(Duration::from_secs(30));
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
-        // Match the S3 SDK: sign the URI exactly as received.
+        // Match S3: encode raw path bytes once and leave existing escapes alone.
         settings.percent_encoding_mode = PercentEncodingMode::Single;
         settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         let Ok(params) = v4::SigningParams::builder()
@@ -295,7 +321,16 @@ pub async fn start_signature_validating_upstream() -> (
         let params = params.into();
 
         let path_and_query = parts.uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
-        let uri = format!("http://{host}{path_and_query}");
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path_and_query, None),
+        };
+        let canonical_path = canonical_s3_path(path);
+        let canonical_path_and_query = match query {
+            Some(query) => format!("{canonical_path}?{query}"),
+            None => canonical_path,
+        };
+        let uri = format!("http://{host}{canonical_path_and_query}");
         let headers = parts.headers.iter().filter(|(name, _)| {
             signed_headers
                 .iter()

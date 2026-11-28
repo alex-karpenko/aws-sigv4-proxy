@@ -46,9 +46,18 @@ fn metrics() -> anyhow::Result<Response<Full<Bytes>>> {
     // Implement metrics logic here
 }
 
-pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+pub async fn listener(cfg: &Config, rx: ShutdownReceiver) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let addr = SocketAddr::new(cfg.listen_on.ip(), cfg.utility_port);
     let tcp_listener = TcpListener::bind(addr).await?;
+    listener_with_tcp_listener(cfg, rx, tcp_listener).await
+}
+
+/// Starts the utility listener on an already-bound socket.
+pub async fn listener_with_tcp_listener(
+    cfg: &Config,
+    mut rx: ShutdownReceiver,
+    tcp_listener: TcpListener,
+) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let request_id_header = cfg.request_id_header.clone();
 
     let task = task::spawn(async move {
@@ -119,23 +128,18 @@ mod tests {
     use std::{net::SocketAddr, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
         sync::watch,
         time,
     };
 
-    fn free_addr() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    }
-
     async fn start_utility_listener() -> (Config, watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
-        let utility_port = free_addr().port();
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = Config::for_tests("http://localhost", None, None);
-        config.utility_port = utility_port;
+        config.utility_port = tcp_listener.local_addr().unwrap().port();
 
         let (shutdown_tx, rx) = watch::channel(false);
-        let handle = listener(&config, rx).await.unwrap();
+        let handle = listener_with_tcp_listener(&config, rx, tcp_listener).await.unwrap();
         (config, shutdown_tx, handle)
     }
 

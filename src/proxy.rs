@@ -77,23 +77,11 @@ impl ProxyHandler {
         debug!(?original_path_and_query);
 
         let uri = Uri::builder()
-            .scheme(self.target_scheme)
-            .authority(self.target_authority)
-            .path_and_query(original_path_and_query)
+            .scheme(self.target_scheme.clone())
+            .authority(self.target_authority.clone())
+            .path_and_query(original_path_and_query.clone())
             .build()?;
         debug!(?uri);
-
-        // Hyper removes chunked framing but leaves earlier transfer codings
-        // applied to the collected body. Forwarding those bytes as identity
-        // would corrupt the payload and invalidate the signature.
-        let codings = remaining_transfer_codings(&parts.headers);
-        if !codings.is_empty() {
-            warn!(?codings, "Rejecting request with unsupported transfer coding");
-            return error_response_with_body(
-                StatusCode::BAD_REQUEST,
-                &format!("unsupported transfer coding: {}", codings.join(", ")),
-            );
-        }
 
         // Hop-by-hop headers must not be forwarded to the upstream: they apply
         // only to this connection. Names listed in `Connection` are hop-by-hop
@@ -116,9 +104,13 @@ impl ProxyHandler {
 
         let method = parts.method;
         let is_head_request = method == http::Method::HEAD;
+        // S3's canonical request encodes raw path bytes such as `=` once. The
+        // upstream must still receive the original URI so the object key is
+        // unchanged; only the signer sees the canonical form.
+        let signing_uri = self.signer.canonicalize_path_and_query(&original_path_and_query)?;
         let signable_request = SignableRequest::new(
             method.as_str(),
-            uri.to_string(),
+            format!("{}://{}{}", self.target_scheme, self.target_authority, signing_uri),
             headers
                 .iter()
                 .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap())),
@@ -269,6 +261,18 @@ impl Service<Request<Incoming>> for ProxyHandler {
         Box::pin(
             async move {
                 let response = async {
+                    // Decide from the headers before collecting the body. RFC 9112
+                    // recommends 501 for an unsupported request transfer coding,
+                    // and clients must not have to upload a body we will discard.
+                    let codings = remaining_transfer_codings(&parts.headers);
+                    if !codings.is_empty() {
+                        warn!(?codings, "Rejecting request with unsupported transfer coding");
+                        return error_response_with_body(
+                            StatusCode::NOT_IMPLEMENTED,
+                            &format!("unsupported transfer coding: {}", codings.join(", ")),
+                        );
+                    }
+
                     let body = match time::timeout(handler.request_timeout, body.collect()).await {
                         Ok(result) => result?.to_bytes(),
                         Err(_) => {
@@ -352,10 +356,23 @@ async fn accept_tls(
 pub async fn listener(
     cfg: &Config,
     credentials_provider: CachedCredentialsProvider,
+    rx: ShutdownReceiver,
+) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+    let tcp_listener = TcpListener::bind(cfg.listen_on).await?;
+    listener_with_tcp_listener(cfg, credentials_provider, rx, tcp_listener).await
+}
+
+/// Starts the proxy on an already-bound listener.
+///
+/// Tests bind `127.0.0.1:0` themselves so the reserved port cannot be stolen
+/// while AWS configuration is loading.
+pub async fn listener_with_tcp_listener(
+    cfg: &Config,
+    credentials_provider: CachedCredentialsProvider,
     mut rx: ShutdownReceiver,
+    tcp_listener: TcpListener,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let req_handler = Arc::new(ProxyHandler::new(cfg, credentials_provider)?);
-    let tcp_listener = TcpListener::bind(cfg.listen_on).await?;
     let tls_acceptor = if let (Some(cert), Some(key)) = (cfg.cert.clone(), cfg.key.clone()) {
         let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key)?;
@@ -434,7 +451,7 @@ mod tests {
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
         sync::{OnceCell, watch},
     };
     use uuid::Uuid;
@@ -452,11 +469,6 @@ mod tests {
 
     fn get_raw_test_config(forward_to: impl Into<String>, service: Option<String>, region: Option<String>) -> Config {
         Config::for_tests(forward_to, service.as_deref(), region.as_deref())
-    }
-
-    fn free_addr() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
     }
 
     fn start_slow_upstream(delay: Duration) -> SocketAddr {
@@ -489,7 +501,10 @@ mod tests {
         addr
     }
 
-    async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
+    async fn start_proxy(config: &mut Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.listen_on = tcp_listener.local_addr().unwrap();
+
         let credentials = Credentials::new("test", "test", None, None, "test");
         let provider = SharedCredentialsProvider::new(credentials);
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
@@ -498,7 +513,9 @@ mod tests {
             .await;
         let cached_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = listener(config, cached_provider, shutdown_rx).await.unwrap();
+        let handle = listener_with_tcp_listener(config, cached_provider, shutdown_rx, tcp_listener)
+            .await
+            .unwrap();
         (shutdown_tx, handle)
     }
 
@@ -543,11 +560,10 @@ mod tests {
             Some("s3".to_string()),
             Some("us-east-1".to_string()),
         );
-        config.listen_on = free_addr();
         config.request_timeout = 1;
         config.connect_timeout = 1;
 
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
+        let (_shutdown_tx, handle) = start_proxy(&mut config).await;
 
         let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
         stream
@@ -571,10 +587,9 @@ mod tests {
             Some("s3".to_string()),
             Some("us-east-1".to_string()),
         );
-        config.listen_on = free_addr();
         config.request_timeout = 1;
 
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
+        let (_shutdown_tx, handle) = start_proxy(&mut config).await;
 
         let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
         stream
@@ -598,9 +613,8 @@ mod tests {
             Some("s3".to_string()),
             Some("us-east-1".to_string()),
         );
-        config.listen_on = free_addr();
 
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
+        let (_shutdown_tx, handle) = start_proxy(&mut config).await;
 
         let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
         stream
@@ -639,10 +653,9 @@ mod tests {
             Some("s3".to_string()),
             Some("us-east-1".to_string()),
         );
-        config.listen_on = free_addr();
         config.request_id_header = request_id::parse_header_name("X-Correlation-Id").unwrap();
 
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
+        let (_shutdown_tx, handle) = start_proxy(&mut config).await;
 
         let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
         stream

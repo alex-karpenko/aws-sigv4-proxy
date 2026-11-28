@@ -145,7 +145,7 @@ async fn inbound_tls_with_cert_and_key() {
     config.cert = Some(cert_path);
     config.key = Some(key_path);
 
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let (_shutdown, handle) = start_proxy(&mut config).await;
     let response = tls_request(
         config.listen_on,
         &certs.ca,
@@ -171,7 +171,7 @@ async fn pending_tls_handshakes_are_bounded() {
     let mut config = test_config(format!("http://{upstream}"));
     config.cert = Some(cert_path);
     config.key = Some(key_path);
-    let (shutdown, handle) = start_proxy(&config).await;
+    let (shutdown, handle) = start_proxy(&mut config).await;
 
     let mut held = Vec::new();
     for _ in 0..MAX_PENDING_TLS_HANDSHAKES {
@@ -216,7 +216,7 @@ async fn outbound_tls_with_custom_ca_succeeds() {
 
     let mut config = test_config(format!("https://localhost:{}", upstream.port()));
     config.ca = Some(ca_path);
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -237,7 +237,7 @@ async fn outbound_tls_with_disabled_verification_succeeds() {
 
     let mut config = test_config(format!("https://localhost:{}", upstream.port()));
     config.no_verify_ssl = true;
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -255,8 +255,8 @@ async fn outbound_tls_without_trusted_ca_returns_500() {
     let certs = generate_certificates();
     let (upstream, upstream_handle) = start_tls_upstream(&certs).await;
 
-    let config = test_config(format!("https://localhost:{}", upstream.port()));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("https://localhost:{}", upstream.port()));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -279,9 +279,15 @@ async fn invalid_ca_bundle_prevents_proxy_startup() {
     config.ca = Some(ca_path);
 
     let (_shutdown, rx) = tokio::sync::watch::channel(false);
-    let error = aws_sigv4_proxy::proxy::listener(&config, test_credentials_provider().await, rx)
-        .await
-        .unwrap_err();
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let error = aws_sigv4_proxy::proxy::listener_with_tcp_listener(
+        &config,
+        test_credentials_provider().await,
+        rx,
+        tcp_listener,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error.to_string().contains("certificate") || error.to_string().contains("pem"),
         "{error:#}"

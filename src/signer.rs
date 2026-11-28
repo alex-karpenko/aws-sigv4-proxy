@@ -6,7 +6,9 @@ use aws_sigv4::{
     },
     sign::v4,
 };
+use http::uri::PathAndQuery;
 use std::{
+    borrow::Cow,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -50,6 +52,29 @@ impl ProxySigner {
         }
     }
 
+    /// Canonicalizes an already-parsed path and query before signing.
+    ///
+    /// `aws-sigv4` expects an encoded URI. S3 must encode raw bytes such as
+    /// `=` once, while existing `%XX` escapes and `/` separators (including
+    /// repeated ones) are preserved verbatim.
+    pub(crate) fn canonicalize_path_and_query(&self, path_and_query: &PathAndQuery) -> anyhow::Result<PathAndQuery> {
+        if self.service != "s3" {
+            return Ok(path_and_query.clone());
+        }
+
+        let value = path_and_query.as_str();
+        let (path, query) = match value.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (value, None),
+        };
+        let path = canonicalize_s3_path(path);
+        let canonical = match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path.into_owned(),
+        };
+        Ok(canonical.parse()?)
+    }
+
     #[cfg(test)]
     fn with_fixed_time(mut self, time: SystemTime) -> Self {
         self.fixed_time = Some(time);
@@ -75,6 +100,43 @@ impl ProxySigner {
     }
 }
 
+/// Percent-encodes raw bytes in an S3 URI path exactly once.
+///
+/// Existing `%XX` escapes are copied unchanged so they are not double-encoded,
+/// and `/` is copied unchanged so repeated slashes survive. Characters outside
+/// the RFC 3986 unreserved set are encoded with uppercase hex.
+fn canonicalize_s3_path(path: &str) -> Cow<'_, str> {
+    let bytes = path.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'/' || is_unreserved(byte) {
+            encoded.push(byte as char);
+            index += 1;
+        } else if byte == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            encoded.push('%');
+            encoded.push(bytes[index + 1] as char);
+            encoded.push(bytes[index + 2] as char);
+            index += 3;
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+            index += 1;
+        }
+    }
+
+    Cow::Owned(encoded)
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +149,7 @@ mod tests {
     use aws_smithy_async::{rt::sleep::TokioSleep, test_util::ManualTimeSource, time::SharedTimeSource};
     use aws_smithy_runtime::client::identity::IdentityCache;
     use aws_smithy_runtime_api::shared::IntoShared;
+    use clap::Parser;
     use std::{
         sync::{
             Arc,
@@ -169,8 +232,7 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
-    async fn authorization_for(service: &str, url: &str) -> String {
-        let signer = signer_with_static_credentials(service, "us-east-1", None).await;
+    async fn authorization_with_signer(signer: &ProxySigner, url: &str) -> String {
         let instructions = signer
             .sign(
                 SignableRequest::new("GET", url, std::iter::empty::<(&str, &str)>(), SignableBody::Bytes(&[])).unwrap(),
@@ -182,6 +244,11 @@ mod tests {
             .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
             .collect::<Vec<_>>();
         header(&headers, "authorization").unwrap().to_owned()
+    }
+
+    async fn authorization_for(service: &str, url: &str) -> String {
+        let signer = signer_with_static_credentials(service, "us-east-1", None).await;
+        authorization_with_signer(&signer, url).await
     }
 
     #[tokio::test]
@@ -219,6 +286,47 @@ mod tests {
             agent_control_alias.contains("/us-east-1/bedrock/aws4_request"),
             "{agent_control_alias}"
         );
+
+        for (alias, scope_service) in [
+            ("email", "ses"),
+            ("appconfigdata", "appconfig"),
+            ("streams-dynamodb", "dynamodb"),
+        ] {
+            let url = format!("https://{alias}.us-east-1.api.aws/resource");
+            let alias_authorization = authorization_for(alias, &url).await;
+            assert_eq!(alias_authorization, authorization_for(scope_service, &url).await);
+            assert!(
+                alias_authorization.contains(&format!("/us-east-1/{scope_service}/aws4_request")),
+                "{alias_authorization}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn inferred_email_endpoint_uses_ses_credential_scope() {
+        let provider = SharedCredentialsProvider::new(Credentials::new(
+            "AKIDEXAMPLE",
+            "secret",
+            None,
+            Some(fixed_time() + Duration::from_secs(3600)),
+            "test",
+        ));
+        let aws_config =
+            aws_config_with_provider(provider.clone(), ManualTimeSource::new(fixed_time()).into_shared()).await;
+        let config = Config::parse_from([
+            "test",
+            "--forward-to",
+            "https://email.us-east-1.api.aws",
+            "--region",
+            "us-east-1",
+        ]);
+        let config = config.apply_aws_config(&aws_config).await.unwrap();
+        assert_eq!(config.service.as_deref(), Some("ses"));
+
+        let signer = ProxySigner::new(&config, CachedCredentialsProvider::new(&aws_config, provider).unwrap())
+            .with_fixed_time(fixed_time());
+        let authorization = authorization_with_signer(&signer, "https://email.us-east-1.api.aws/send").await;
+        assert!(authorization.contains("/us-east-1/ses/aws4_request"), "{authorization}");
     }
 
     #[tokio::test]
@@ -282,6 +390,40 @@ mod tests {
                  Signature=effefddf4591300a6802612f84540512cfca8f9e6ec1c340d59bebd31eac45c7"
             )
         );
+    }
+
+    #[test]
+    fn canonicalizes_raw_s3_path_once() {
+        assert_eq!(
+            canonicalize_s3_path("/bucket/a%20b//year=2026/file.parquet"),
+            "/bucket/a%20b//year%3D2026/file.parquet"
+        );
+        assert_eq!(canonicalize_s3_path("/bucket/a+b"), "/bucket/a%2Bb");
+        assert_eq!(canonicalize_s3_path("/bucket/%2f//key"), "/bucket/%2f//key");
+    }
+
+    #[tokio::test]
+    async fn signs_literal_and_escaped_equals_in_s3_keys_identically() {
+        let signer = signer_with_static_credentials("s3", "us-east-1", None).await;
+        let expected = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20231114/us-east-1/s3/aws4_request, \
+                        SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+                        Signature=140200eebd6bb213fa8a2bd8af03b871853b1cbc794c582f77a2c2b8dddf771a";
+
+        for url in [
+            "https://s3.us-east-1.amazonaws.com/bucket/year=2026/file.parquet",
+            "https://s3.us-east-1.amazonaws.com/bucket/year%3D2026/file.parquet",
+        ] {
+            let uri: http::Uri = url.parse().unwrap();
+            let canonical = signer
+                .canonicalize_path_and_query(uri.path_and_query().unwrap())
+                .unwrap();
+            let canonical_url = format!("https://s3.us-east-1.amazonaws.com{canonical}");
+            assert_eq!(
+                authorization_with_signer(&signer, &canonical_url).await,
+                expected,
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]

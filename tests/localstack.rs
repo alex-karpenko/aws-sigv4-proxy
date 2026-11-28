@@ -9,7 +9,7 @@ use aws_sdk_opensearch::types::{ClusterConfig, OpenSearchPartitionInstanceType};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sigv4_proxy::config::Config;
 use clap::Parser;
-use common::{free_addr, localstack::LocalStack, start_proxy_with_provider};
+use common::{localstack::LocalStack, start_proxy_with_provider};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{sync::watch, task::JoinHandle, time};
 use uuid::Uuid;
@@ -36,10 +36,8 @@ impl RunningProxy {
             "--region",
             "us-east-1",
         ]);
-        config.listen_on = free_addr();
-
         let provider = SharedCredentialsProvider::new(credentials);
-        let (shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+        let (shutdown, handle) = start_proxy_with_provider(&mut config, provider).await;
         Self {
             addr: config.listen_on,
             _shutdown: shutdown,

@@ -8,7 +8,13 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener},
     time::{Duration, SystemTime},
 };
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+    task::JoinSet,
+    time,
+};
 
 fn start_raw_upstream(response: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -35,8 +41,8 @@ async fn recv_captured(requests: &mut mpsc::Receiver<CapturedRequest>) -> Captur
 #[tokio::test]
 async fn client_authorization_is_replaced_with_a_fresh_signature() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -65,8 +71,8 @@ async fn client_authorization_is_replaced_with_a_fresh_signature() {
 async fn caller_session_token_is_dropped_for_long_lived_proxy_credentials() {
     let provider = SharedCredentialsProvider::new(Credentials::new("proxy-key", "proxy-secret", None, None, "test"));
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy_with_provider(&mut config, provider).await;
 
     let response = send_raw(
         config.listen_on,
@@ -98,8 +104,8 @@ async fn proxy_session_token_replaces_callers_token() {
         "test",
     ));
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy_with_provider(&mut config, provider).await;
 
     let response = send_raw(
         config.listen_on,
@@ -123,8 +129,8 @@ async fn proxy_session_token_replaces_callers_token() {
 #[tokio::test]
 async fn chunked_request_body_is_forwarded_as_identity() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -144,15 +150,50 @@ async fn chunked_request_body_is_forwarded_as_identity() {
 #[tokio::test]
 async fn unsupported_request_transfer_coding_is_rejected() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
         "POST /bucket/key HTTP/1.1\r\nHost: client.example\r\nTransfer-Encoding: gzip, chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n9\r\ngzipbytes\r\n0\r\n\r\n",
     )
     .await;
-    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("unsupported transfer coding: gzip"),
+        "{response}"
+    );
+    assert!(requests.try_recv().is_err(), "rejected request reached upstream");
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn unsupported_request_transfer_coding_is_rejected_before_body_is_sent() {
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
+
+    let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+    stream
+        .write_all(
+            b"POST /bucket/key HTTP/1.1\r\nHost: client.example\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    // No body is sent. The final response must still arrive before the
+    // request timeout, proving the coding was rejected from the headers.
+    let mut response = Vec::new();
+    time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+        .await
+        .expect("proxy waited for the body before rejecting its transfer coding")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
     assert!(
         response
             .to_ascii_lowercase()
@@ -170,8 +211,8 @@ async fn chunked_response_body_is_forwarded_as_identity() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nd\r\nhello chunked\r\n0\r\n\r\n",
     );
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -193,8 +234,8 @@ async fn unsupported_response_transfer_coding_is_rejected() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n9\r\ngzipbytes\r\n0\r\n\r\n",
     );
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -218,8 +259,8 @@ async fn conditional_get_preserves_304_with_residual_transfer_coding() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
     );
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -242,8 +283,8 @@ async fn head_response_with_residual_transfer_coding_is_preserved() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n",
     );
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -264,8 +305,8 @@ async fn head_response_with_residual_transfer_coding_is_preserved() {
 #[tokio::test]
 async fn proxy_signature_validates_over_the_forwarded_request() {
     let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let mut client = FramedClient::connect(config.listen_on).await;
     let response = client
@@ -348,8 +389,8 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
 #[tokio::test]
 async fn proxy_signature_validates_s3_uri_rules_for_encoded_keys() {
     let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let mut client = FramedClient::connect(config.listen_on).await;
     let response = client
@@ -406,10 +447,32 @@ async fn proxy_signature_validates_s3_uri_rules_for_encoded_keys() {
 }
 
 #[tokio::test]
+async fn proxy_signature_validates_s3_keys_with_literal_and_escaped_equals() {
+    let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
+
+    for path in ["/bucket/year=2026/file.parquet", "/bucket/year%3D2026/file.parquet"] {
+        let mut client = FramedClient::connect(config.listen_on).await;
+        let response = client
+            .request(&format!("GET {path} HTTP/1.1\r\nHost: client.example\r\n\r\n"))
+            .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{path}: {response}");
+        assert!(response.ends_with("valid"), "{path}: {response}");
+
+        let captured = recv_captured(&mut requests).await;
+        assert_eq!(captured.parts.uri.path_and_query().unwrap().as_str(), path);
+    }
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
 async fn hop_by_hop_headers_are_not_forwarded_upstream() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -452,8 +515,8 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
         ],
     )
     .await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let mut client = FramedClient::connect(config.listen_on).await;
     let first = client
@@ -483,7 +546,7 @@ async fn request_id_header_is_forwarded_upstream_and_echoed_back() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
     let mut config = test_config(format!("http://{upstream}"));
     config.request_id_header = "x-correlation-id".parse().unwrap();
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -509,8 +572,8 @@ async fn request_id_header_is_forwarded_upstream_and_echoed_back() {
 #[tokio::test]
 async fn query_string_and_body_are_preserved() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -536,8 +599,8 @@ async fn query_string_and_body_are_preserved() {
 async fn upstream_error_status_and_body_are_passed_through() {
     let body = "<Error><Code>NoSuchKey</Code></Error>";
     let (upstream, _requests, upstream_handle) = start_capture_upstream(StatusCode::NOT_FOUND, body).await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -563,8 +626,8 @@ async fn signing_failure_returns_500_with_request_id() {
             std::io::Error::other("credentials unavailable"),
         ))
     }));
-    let config = test_config("http://127.0.0.1:9");
-    let (_shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+    let mut config = test_config("http://127.0.0.1:9");
+    let (_shutdown, handle) = start_proxy_with_provider(&mut config, provider).await;
 
     let response = send_raw(
         config.listen_on,
@@ -583,8 +646,8 @@ async fn signing_failure_returns_500_with_request_id() {
 
 #[tokio::test]
 async fn connection_failure_returns_500() {
-    let config = test_config("http://127.0.0.1:9");
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config("http://127.0.0.1:9");
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let response = send_raw(
         config.listen_on,
@@ -603,8 +666,8 @@ async fn concurrent_requests_are_all_forwarded() {
     const REQUESTS: usize = 50;
 
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
-    let config = test_config(format!("http://{upstream}"));
-    let (_shutdown, handle) = start_proxy(&config).await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
 
     let mut tasks = JoinSet::new();
     for index in 0..REQUESTS {
