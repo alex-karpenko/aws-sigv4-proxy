@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # TODO: remove when testcontainers fixes it
+    "RUSTSEC-2026-0440", # temporary exception: astral-tokio-tar is unmaintained in the testcontainers dev dependency tree
+    "RUSTSEC-2026-0543", # temporary exception: chrono is unmaintained in the testcontainers dev dependency tree
+]
