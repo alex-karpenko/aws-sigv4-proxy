@@ -30,12 +30,13 @@ jobs:
           RUSTFLAGS: -Cinstrument-coverage
           LLVM_PROFILE_FILE: asw-sigv4-proxy-%p-%m.profraw
         run: |
-          cargo build
-          cargo test
+          cargo build --locked
+          cargo test --locked --all-targets
 
       - name: Generate coverage
         run: |
-          grcov/grcov $(find . -name "asw-sigv4-proxy-*.profraw" -print) \
+          mapfile -d '' profiles < <(find . -name "asw-sigv4-proxy-*.profraw" -print0)
+          grcov/grcov "${profiles[@]}" \
             --branch \
             --ignore-not-existing \
             --binary-path ./target/debug/ \

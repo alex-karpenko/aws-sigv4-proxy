@@ -2,6 +2,9 @@
 .github/
 target/
 tests/
+# Cargo validates explicitly declared test paths even during release builds.
+!tests/aws_smoke.rs
+!tests/localstack.rs
 !tests/scripts/
 *.md
 *.snap

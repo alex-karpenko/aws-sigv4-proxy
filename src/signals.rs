@@ -43,3 +43,31 @@ impl SignalHandler {
         info!(%signal, "Signal has been received");
     }
 }
+
+/// Stops accepting requests on shutdown while allowing an active request to finish.
+pub async fn serve_connection<I, S>(io: I, service: S, mut rx: ShutdownReceiver)
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S: hyper::service::Service<
+            http::Request<hyper::body::Incoming>,
+            Response = http::Response<http_body_util::Full<hyper::body::Bytes>>,
+            Error = anyhow::Error,
+        >,
+{
+    let connection = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(std::time::Duration::from_secs(30))
+        .serve_connection(io, service);
+    tokio::pin!(connection);
+    let result = select! {
+        biased;
+        _ = rx.changed() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+        result = &mut connection => result,
+    };
+    if let Err(err) = result {
+        tracing::debug!(error = ?err, "Connection closed with an error");
+    }
+}
