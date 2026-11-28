@@ -41,6 +41,17 @@ impl CachedCredentialsProvider {
             .ok_or_else(|| Error::msg("AWS async sleep implementation is not configured"))?;
         let identity_resolver = SharedIdentityResolver::new(credentials_provider);
 
+        // The identity cache derives its load timeout from retry and timeout
+        // settings in the config bag. Without these, it falls back to SDK
+        // defaults and can cancel an in-flight AssumeRole call too early.
+        let mut config_bag = ConfigBag::base();
+        if let Some(retry_config) = aws_config.retry_config() {
+            config_bag.interceptor_state().store_put(retry_config.clone());
+        }
+        if let Some(timeout_config) = aws_config.timeout_config() {
+            config_bag.interceptor_state().store_put(timeout_config.clone());
+        }
+
         // The runtime components are only used to satisfy the identity cache
         // contract. No auth operation is performed by these placeholder schemes.
         let runtime_components = RuntimeComponentsBuilder::new("aws-sigv4-proxy")
@@ -58,7 +69,7 @@ impl CachedCredentialsProvider {
             identity_cache,
             identity_resolver,
             runtime_components,
-            config_bag: ConfigBag::base(),
+            config_bag,
         })
     }
 
@@ -70,7 +81,7 @@ impl CachedCredentialsProvider {
                 &self.config_bag,
             )
             .await
-            .map_err(|err| Error::msg(err.to_string()))
+            .map_err(Error::from_boxed)
     }
 }
 
@@ -78,17 +89,32 @@ impl CachedCredentialsProvider {
 mod tests {
     use super::*;
     use aws_config::BehaviorVersion;
-    use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn};
-    use aws_smithy_async::test_util::tick_advance_sleep::tick_advance_time_and_sleep;
+    use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::error::CredentialsError};
+    use aws_smithy_async::{
+        test_util::controlled_time_and_sleep, test_util::tick_advance_sleep::tick_advance_time_and_sleep,
+    };
     use aws_smithy_runtime::client::identity::IdentityCache;
     use aws_smithy_runtime_api::shared::IntoShared;
+    use aws_smithy_types::{retry::RetryConfig, timeout::TimeoutConfig};
     use std::{
+        fmt,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
-        time::Duration,
+        time::{Duration, SystemTime},
     };
+
+    #[derive(Debug)]
+    struct ProviderDetail;
+
+    impl fmt::Display for ProviderDetail {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "provider detail")
+        }
+    }
+
+    impl std::error::Error for ProviderDetail {}
 
     async fn counted_provider(
         calls: Arc<AtomicUsize>,
@@ -170,6 +196,55 @@ mod tests {
         assert_ne!(
             first.data::<Credentials>().unwrap().access_key_id(),
             second.data::<Credentials>().unwrap().access_key_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolution_uses_sdk_retry_and_timeout_settings() {
+        let (time_source, sleep_impl, mut gate) = controlled_time_and_sleep(SystemTime::now());
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn(|| async {
+            std::future::pending::<aws_credential_types::provider::Result>().await
+        }));
+        let aws_config = aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(provider.clone())
+            .time_source(time_source)
+            .sleep_impl(sleep_impl)
+            .retry_config(RetryConfig::standard().with_max_attempts(5))
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .build(),
+            )
+            .identity_cache(IdentityCache::lazy().build())
+            .load()
+            .await;
+        let cached = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
+
+        let task = tokio::spawn(async move { cached.resolve_identity().await });
+        let timeout = gate.expect_sleep().await;
+        assert!(
+            timeout.duration() > Duration::from_secs(30),
+            "unexpected identity cache timeout: {:?}",
+            timeout.duration()
+        );
+        timeout.allow_progress();
+
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn resolution_preserves_provider_error_chain() {
+        let (time_source, sleep_impl) = tick_advance_time_and_sleep();
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn(|| async {
+            Err::<Credentials, _>(CredentialsError::provider_error(ProviderDetail))
+        }));
+        let cached = cached_provider(time_source.into_shared(), sleep_impl.into_shared(), provider).await;
+
+        let err = cached.resolve_identity().await.unwrap_err();
+        let chain = err.chain().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(
+            chain.iter().any(|message| message.contains("provider detail")),
+            "{chain:?}"
         );
     }
 }
