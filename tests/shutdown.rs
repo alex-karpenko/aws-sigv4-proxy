@@ -1,15 +1,64 @@
 #![cfg(unix)]
 
-use std::{io::ErrorKind, net::SocketAddr, process::Command, time::Duration};
-use tokio::{io::AsyncWriteExt, net::TcpStream, time};
+use std::{
+    io::ErrorKind,
+    net::SocketAddr,
+    process::{Child, Command, ExitStatus},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time,
+};
 
-fn free_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn free_addrs() -> (SocketAddr, SocketAddr) {
+    // Bind both at once so the OS cannot hand back the same port twice.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let utility = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    (proxy.local_addr().unwrap(), utility.local_addr().unwrap())
 }
 
-async fn wait_for_utility(addr: SocketAddr) {
-    for _ in 0..100 {
+/// Ensures the spawned proxy is killed and reaped if a test fails early.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("proxy child was already reaped")
+    }
+
+    async fn wait_bounded(&mut self, timeout: Duration) -> ExitStatus {
+        time::timeout(timeout, async {
+            loop {
+                match self.child().try_wait() {
+                    Ok(Some(status)) => return status,
+                    Ok(None) => time::sleep(Duration::from_millis(20)).await,
+                    Err(err) => panic!("failed to wait for proxy: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("proxy did not exit after SIGTERM")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn wait_for_utility(addr: SocketAddr, child: &mut ChildGuard) {
+    for _ in 0..200 {
         match TcpStream::connect(addr).await {
             Ok(mut stream) => {
                 stream
@@ -19,41 +68,93 @@ async fn wait_for_utility(addr: SocketAddr) {
                 return;
             }
             Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-                time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(50)).await;
             }
             Err(err) => panic!("unexpected connection error: {err}"),
         }
     }
-    panic!("utility listener did not start");
+    panic!(
+        "utility listener {addr} did not start; child status: {:?}",
+        child.child().try_wait()
+    );
+}
+
+async fn start_slow_upstream(delay: Duration) -> (SocketAddr, oneshot::Receiver<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (request_received_tx, request_received_rx) = oneshot::channel();
+
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0_u8; 1024];
+        let _ = stream.read(&mut buffer).await.unwrap();
+        let _ = request_received_tx.send(());
+        time::sleep(delay).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    (addr, request_received_rx, handle)
 }
 
 #[tokio::test]
-async fn sigterm_stops_the_proxy_cleanly() {
-    let listen_on = free_addr();
-    let utility_port = free_addr().port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"))
-        .args([
-            "--forward-to",
-            "http://127.0.0.1:9",
-            "--service",
-            "s3",
-            "--listen-on",
-            &listen_on.to_string(),
-            "--utility-port",
-            &utility_port.to_string(),
-        ])
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .env("AWS_CONFIG_FILE", "/dev/null")
-        .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-        .spawn()
+async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
+    let (upstream, request_received, upstream_handle) = start_slow_upstream(Duration::from_millis(500)).await;
+    let (listen_on, utility_addr) = free_addrs();
+    let utility_port = utility_addr.port();
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"))
+            .args([
+                "--forward-to",
+                &format!("http://{upstream}"),
+                "--service",
+                "s3",
+                "--listen-on",
+                &listen_on.to_string(),
+                "--utility-port",
+                &utility_port.to_string(),
+            ])
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", "/dev/null")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port), &mut child).await;
+
+    let client = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(listen_on).await.unwrap();
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+            .await
+            .expect("timed out reading proxied response")
+            .unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    });
+
+    time::timeout(Duration::from_secs(5), request_received)
+        .await
+        .expect("proxy did not forward the in-flight request")
         .unwrap();
+    assert_eq!(unsafe { libc::kill(child.child().id() as i32, libc::SIGTERM) }, 0);
 
-    wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port)).await;
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let response = time::timeout(Duration::from_secs(10), client)
+        .await
+        .expect("in-flight request did not finish during shutdown")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    let status = child.wait().unwrap();
+    let status = child.wait_bounded(Duration::from_secs(10)).await;
     assert!(status.success(), "proxy exited with {status}");
+    upstream_handle.await.unwrap();
 }

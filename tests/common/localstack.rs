@@ -107,7 +107,12 @@ impl LocalStack {
 
     /// SDK config that routes requests through the proxy instead of directly to LocalStack.
     pub async fn config_via_proxy(&self, proxy_addr: SocketAddr) -> SdkConfig {
-        let credentials = Credentials::new("client", "client", None, None, "test");
+        self.config_via_proxy_with_credentials(proxy_addr, "client").await
+    }
+
+    /// SDK config with a caller identity distinct from the proxy's signer.
+    pub async fn config_via_proxy_with_credentials(&self, proxy_addr: SocketAddr, access_key_id: &str) -> SdkConfig {
+        let credentials = Credentials::new(access_key_id, "client-secret", None, None, "test");
         aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(LOCALSTACK_REGION))
             .credentials_provider(credentials)

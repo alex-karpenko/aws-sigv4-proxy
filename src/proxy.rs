@@ -8,7 +8,7 @@ use crate::{
 };
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
-    HeaderName, Request, Response, StatusCode, Uri,
+    HeaderMap, HeaderName, Request, Response, StatusCode, Uri,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
@@ -79,24 +79,14 @@ impl ProxyHandler {
         // Hop-by-hop headers must not be forwarded to the upstream: they apply
         // only to this connection. Names listed in `Connection` are hop-by-hop
         // as well, per RFC 9110.
-        let connection_tokens = parts
-            .headers
-            .get_all(http::header::CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .collect::<HashSet<_>>();
+        let connection_tokens = connection_options(&parts.headers);
         let headers = parts
             .headers
             .iter()
             .filter(|(name, _value)| {
-                let name = name.as_str();
-                name != http::header::HOST.as_str()
-                    && name != http::header::AUTHORIZATION.as_str()
-                    && !is_hop_by_hop(name)
-                    && !connection_tokens.contains(name)
+                name.as_str() != http::header::HOST.as_str()
+                    && name.as_str() != http::header::AUTHORIZATION.as_str()
+                    && is_forwardable_header(name, &connection_tokens)
             })
             .collect::<Vec<_>>();
         debug!(?headers);
@@ -126,8 +116,9 @@ impl ProxyHandler {
 
         match time::timeout(self.request_timeout, async {
             let response = self.client.request(signed_request).await?;
-            let (parts, body) = response.into_parts();
+            let (mut parts, body) = response.into_parts();
             let bytes = body.collect().await?.to_bytes();
+            strip_hop_by_hop_headers(&mut parts.headers);
             Ok::<_, anyhow::Error>(Response::from_parts(parts, Full::new(bytes)))
         })
         .await
@@ -139,6 +130,38 @@ impl ProxyHandler {
             }
         }
     }
+}
+
+/// Returns the header names listed in `Connection` headers, lowercased.
+fn connection_options(headers: &HeaderMap) -> HashSet<String> {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn is_forwardable_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
+    !is_hop_by_hop(name.as_str()) && !connection_tokens.contains(name.as_str())
+}
+
+/// Removes hop-by-hop headers from an upstream response before it is sent to
+/// the client. Otherwise an upstream `Connection: close` would also close the
+/// client-facing connection.
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let connection_tokens = connection_options(headers);
+    let mut filtered = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers.drain() {
+        if let Some(name) = name
+            && is_forwardable_header(&name, &connection_tokens)
+        {
+            filtered.append(name, value);
+        }
+    }
+    *headers = filtered;
 }
 
 fn is_hop_by_hop(name: &str) -> bool {

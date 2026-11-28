@@ -188,7 +188,7 @@ impl Config {
             return None;
         }
 
-        Some(service.to_string())
+        Some(signing_service_from_endpoint(service).to_string())
     }
 
     fn parse_listen_on(s: &str) -> Result<SocketAddr, String> {
@@ -228,6 +228,21 @@ impl Config {
             cert: None,
             key: None,
         }
+    }
+}
+
+/// Maps an endpoint hostname label to the SigV4 signing service name.
+///
+/// A few AWS endpoints use a service code in DNS that differs from the name
+/// required in the SigV4 credential scope. `--service` still takes precedence
+/// over this mapping.
+fn signing_service_from_endpoint(service: &str) -> &str {
+    match service {
+        // S3 Control endpoints sign with the S3 service name.
+        "s3-control" => "s3",
+        // Bedrock Runtime endpoints sign with the Bedrock service name.
+        "bedrock-runtime" => "bedrock",
+        _ => service,
     }
 }
 
@@ -319,6 +334,20 @@ mod tests {
     #[case("https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1", None, Some("s3"))]
     #[case("https://s3.us-east-1.api.aws", "us-east-1", None, Some("s3"))]
     #[case(
+        "https://123456789012.s3-control.dualstack.us-east-1.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case("https://s3-control.us-east-1.amazonaws.com", "us-east-1", None, Some("s3"))]
+    #[case("https://bedrock-runtime.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
+    #[case(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("bedrock")
+    )]
+    #[case(
         "https://vpce-0123456789abcdef0-01234567.s3.us-east-1.vpce.amazonaws.com",
         "us-east-1",
         None,
@@ -330,6 +359,12 @@ mod tests {
     #[case("https://ec2.eu-west-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://eu-west-1.ec2.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-central-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
+    #[case(
+        "https://123456789012.s3-control.dualstack.us-east-1.amazonaws.com",
+        "us-east-1",
+        Some("custom-signing-name"),
+        Some("custom-signing-name")
+    )]
     fn test_get_service(
         #[case] forward_to: String,
         #[case] region: String,

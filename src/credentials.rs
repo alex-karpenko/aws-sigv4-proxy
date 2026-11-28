@@ -92,6 +92,7 @@ mod tests {
     use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::error::CredentialsError};
     use aws_smithy_async::{
         test_util::controlled_time_and_sleep, test_util::tick_advance_sleep::tick_advance_time_and_sleep,
+        time::SharedTimeSource,
     };
     use aws_smithy_runtime::client::identity::IdentityCache;
     use aws_smithy_runtime_api::shared::IntoShared;
@@ -104,7 +105,11 @@ mod tests {
         },
         time::{Duration, SystemTime},
     };
-    use tokio::task::JoinSet;
+    use tokio::{
+        sync::{Barrier, Notify},
+        task::{JoinSet, yield_now},
+        time,
+    };
 
     #[derive(Debug)]
     struct ProviderDetail;
@@ -258,25 +263,72 @@ mod tests {
         assert!(err.to_string().contains("sleep"), "{err:#}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_resolutions_share_single_provider_call() {
+        const TASKS: usize = 10;
+
         let (time_source, sleep_impl) = tick_advance_time_and_sleep();
+        let time_source: SharedTimeSource = time_source.into_shared();
         let calls = Arc::new(AtomicUsize::new(0));
-        let provider = counted_provider(
-            calls.clone(),
-            time_source.clone().into_shared(),
-            Duration::from_secs(600),
-        )
-        .await;
-        let cached = Arc::new(cached_provider(time_source.into_shared(), sleep_impl.into_shared(), provider).await);
+        let provider_started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
 
+        // Hold the first provider call open until every task has entered the
+        // cache. Otherwise this test could pass with one cold load followed by
+        // nine warm-cache hits even if concurrent misses were not coalesced.
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn({
+            let calls = calls.clone();
+            let provider_started = provider_started.clone();
+            let gate = gate.clone();
+            let time_source = time_source.clone();
+            move || {
+                let calls = calls.clone();
+                let provider_started = provider_started.clone();
+                let gate = gate.clone();
+                let time_source = time_source.clone();
+                async move {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    provider_started.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                    Ok(Credentials::new(
+                        format!("key-{call}"),
+                        "secret",
+                        None,
+                        Some(time_source.now() + Duration::from_secs(600)),
+                        "test",
+                    ))
+                }
+            }
+        }));
+        let cached = Arc::new(cached_provider(time_source, sleep_impl.into_shared(), provider).await);
+
+        let barrier = Arc::new(Barrier::new(TASKS));
+        let task_started = Arc::new(AtomicUsize::new(0));
         let mut tasks = JoinSet::new();
-        for _ in 0..10 {
+        for _ in 0..TASKS {
             let cached = cached.clone();
-            tasks.spawn(async move { cached.resolve_identity().await.unwrap() });
+            let barrier = barrier.clone();
+            let task_started = task_started.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                task_started.fetch_add(1, Ordering::SeqCst);
+                cached.resolve_identity().await.unwrap()
+            });
         }
-        let identities = tasks.join_all().await;
 
+        time::timeout(Duration::from_secs(5), async {
+            while provider_started.load(Ordering::SeqCst) == 0 || task_started.load(Ordering::SeqCst) < TASKS {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("concurrent resolutions did not reach the identity cache");
+        for _ in 0..TASKS {
+            yield_now().await;
+        }
+        gate.notify_one();
+
+        let identities = tasks.join_all().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
             identities

@@ -36,6 +36,77 @@ async fn client_authorization_is_replaced_with_a_fresh_signature() {
 }
 
 #[tokio::test]
+async fn proxy_signature_validates_over_the_forwarded_request() {
+    let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let mut client = FramedClient::connect(config.listen_on).await;
+    let response = client
+        .request(
+            "POST /bucket/key?x=1 HTTP/1.1\r\nHost: client.example\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world",
+        )
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("valid"), "{response}");
+
+    let captured = requests.recv().await.unwrap();
+    let authorization = captured
+        .parts
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let amz_date = captured
+        .parts
+        .headers
+        .get("x-amz-date")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let checksum = captured
+        .parts
+        .headers
+        .get("x-amz-content-sha256")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(authorization.contains("/us-east-1/s3/aws4_request"), "{authorization}");
+
+    // Replay the signed headers against a different path, query and body. The
+    // validator must reject this even though the Authorization header itself
+    // is unchanged.
+    let tampered = format!(
+        "POST /bucket/key?x=2 HTTP/1.1\r\nHost: {upstream}\r\nAuthorization: {authorization}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {checksum}\r\nContent-Length: 8\r\n\r\ntampered"
+    );
+    let wrong_host = format!(
+        "POST /bucket/key?x=1 HTTP/1.1\r\nHost: wrong.example\r\nAuthorization: {authorization}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {checksum}\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world"
+    );
+
+    let mut direct = FramedClient::connect(upstream).await;
+    let negative_control = direct.request(&tampered).await;
+    assert!(
+        negative_control.starts_with("HTTP/1.1 403 Forbidden"),
+        "{negative_control}"
+    );
+    let _ = requests.recv().await.unwrap();
+
+    let wrong_host_response = direct.request(&wrong_host).await;
+    assert!(
+        wrong_host_response.starts_with("HTTP/1.1 403 Forbidden"),
+        "{wrong_host_response}"
+    );
+    let _ = requests.recv().await.unwrap();
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
 async fn hop_by_hop_headers_are_not_forwarded_upstream() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
     let config = test_config(format!("http://{upstream}"));
@@ -55,6 +126,43 @@ async fn hop_by_hop_headers_are_not_forwarded_upstream() {
             "{name} was forwarded upstream"
         );
     }
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream_with_headers(
+        StatusCode::OK,
+        "ok",
+        &[
+            ("connection", "close, x-internal"),
+            ("x-internal", "upstream-secret"),
+            ("keep-alive", "timeout=5"),
+        ],
+    )
+    .await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let mut client = FramedClient::connect(config.listen_on).await;
+    let first = client
+        .request("GET /first HTTP/1.1\r\nHost: client.example\r\n\r\n")
+        .await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    for name in ["connection", "x-internal", "keep-alive"] {
+        assert!(header_value(&first, name).is_none(), "{name} was forwarded to client");
+    }
+    let _ = requests.recv().await.unwrap();
+
+    // The client connection must remain usable even though the upstream
+    // response asked for `Connection: close`.
+    let second = client
+        .request("GET /second HTTP/1.1\r\nHost: client.example\r\n\r\n")
+        .await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    let _ = requests.recv().await.unwrap();
 
     handle.abort();
     upstream_handle.abort();

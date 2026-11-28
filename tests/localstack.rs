@@ -1,6 +1,7 @@
 mod common;
 
 use aws_config::SdkConfig;
+use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
 };
@@ -8,7 +9,7 @@ use aws_sdk_opensearch::types::{ClusterConfig, OpenSearchPartitionInstanceType};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sigv4_proxy::config::Config;
 use clap::Parser;
-use common::{free_addr, localstack::LocalStack, start_proxy};
+use common::{free_addr, localstack::LocalStack, start_proxy_with_provider};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{sync::watch, task::JoinHandle, time};
 use uuid::Uuid;
@@ -21,6 +22,10 @@ struct RunningProxy {
 
 impl RunningProxy {
     async fn start(stack: &LocalStack, service: &str) -> Self {
+        Self::start_with_credentials(stack, service, Credentials::new("proxy", "test", None, None, "test")).await
+    }
+
+    async fn start_with_credentials(stack: &LocalStack, service: &str, credentials: Credentials) -> Self {
         let forward_to = stack.endpoint().await.unwrap();
         let mut config = Config::parse_from([
             "test",
@@ -33,7 +38,8 @@ impl RunningProxy {
         ]);
         config.listen_on = free_addr();
 
-        let (shutdown, handle) = start_proxy(&config).await;
+        let provider = SharedCredentialsProvider::new(credentials);
+        let (shutdown, handle) = start_proxy_with_provider(&config, provider).await;
         Self {
             addr: config.listen_on,
             _shutdown: shutdown,
@@ -193,14 +199,24 @@ async fn dynamodb_items_round_trip_through_proxy() {
 }
 
 #[tokio::test]
-async fn sts_caller_identity_works_through_proxy() {
+async fn sts_caller_identity_uses_proxy_credentials() {
+    const CLIENT_ACCOUNT: &str = "222222222222";
+    const PROXY_ACCOUNT: &str = "111111111111";
+
     let stack = LocalStack::start().await.unwrap();
-    let proxy = RunningProxy::start(&stack, "sts").await;
-    let client = aws_sdk_sts::Client::new(&config_via(&stack, &proxy).await);
+    let credentials = Credentials::new(PROXY_ACCOUNT, "proxy-secret", None, None, "test");
+    let proxy = RunningProxy::start_with_credentials(&stack, "sts", credentials).await;
+    let config = stack
+        .config_via_proxy_with_credentials(proxy.addr, CLIENT_ACCOUNT)
+        .await;
+    let client = aws_sdk_sts::Client::new(&config);
 
     let identity = client.get_caller_identity().send().await.unwrap();
-    assert_eq!(identity.account(), Some("000000000000"));
-    assert!(identity.arn().is_some());
+    // LocalStack derives the account from the SigV4 access key ID. If the
+    // client's original identity were forwarded, this would be CLIENT_ACCOUNT.
+    assert_eq!(identity.account(), Some(PROXY_ACCOUNT));
+    let expected_arn = format!("arn:aws:iam::{PROXY_ACCOUNT}:root");
+    assert_eq!(identity.arn(), Some(expected_arn.as_str()));
     assert!(identity.user_id().is_some());
 }
 
