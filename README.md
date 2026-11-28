@@ -63,6 +63,8 @@ Options:
           Path to a server certificates file bundle (enables TLS, disabled by default)
   -k, --key <KEY>
           Path to certificate's private key file (enables TLS, disabled by default)
+      --request-id-header <REQUEST_ID_HEADER>
+          Header to read and echo the request ID from [default: x-request-id]
   -h, --help
           Print help
   -V, --version
@@ -124,6 +126,14 @@ To force using SSL for incoming connections, you should specify a path to valid 
 both are in the PEM format.
 
 File with SSL certificate may contain intermediate certificates (chain) as well.
+
+### Request ID
+
+Every request handled by `aws-sigv4-proxy` gets a request ID which is included in its debug log records and returned in
+the `X-Request-Id` response header. To correlate proxy logs with a specific caller request, send the `X-Request-Id`
+header yourself — its value will be reused. Otherwise, a random UUID v4 is generated for the request. The header is
+also forwarded to the upstream service. Use `--request-id-header` to read and echo a different header (for example,
+`X-Correlation-Id`).
 
 ### Helm chart
 
