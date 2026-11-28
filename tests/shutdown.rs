@@ -1,8 +1,11 @@
 #![cfg(unix)]
 
+use rcgen::generate_simple_self_signed;
 use std::{
+    fs,
     io::ErrorKind,
     net::SocketAddr,
+    path::PathBuf,
     process::{Child, Command, ExitStatus},
     time::Duration,
 };
@@ -13,12 +16,42 @@ use tokio::{
     task::JoinHandle,
     time,
 };
+use uuid::Uuid;
 
 fn free_addrs() -> (SocketAddr, SocketAddr) {
     // Bind both at once so the OS cannot hand back the same port twice.
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let utility = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     (proxy.local_addr().unwrap(), utility.local_addr().unwrap())
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("aws-sigv4-proxy-shutdown-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_self_signed_cert(dir: &TempDir) -> (PathBuf, PathBuf) {
+    let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    fs::write(&cert, certified.cert.pem()).unwrap();
+    fs::write(&key, certified.signing_key.serialize_pem()).unwrap();
+    (cert, key)
 }
 
 /// Ensures the spawned proxy is killed and reaped if a test fails early.
@@ -180,4 +213,61 @@ async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
     let status = child.wait_bounded(Duration::from_secs(10)).await;
     assert!(status.success(), "proxy exited with {status}");
     upstream_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn sigterm_interrupts_incomplete_tls_handshake() {
+    let dir = TempDir::new();
+    let (cert, key) = write_self_signed_cert(&dir);
+    let (listen_on, utility_addr) = free_addrs();
+    let utility_port = utility_addr.port();
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"))
+            .args([
+                "--forward-to",
+                "http://127.0.0.1:1",
+                "--service",
+                "s3",
+                "--listen-on",
+                &listen_on.to_string(),
+                "--utility-port",
+                &utility_port.to_string(),
+                "--cert",
+                cert.to_str().unwrap(),
+                "--key",
+                key.to_str().unwrap(),
+            ])
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", "/dev/null")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port), &mut child).await;
+
+    // Connect but never send a ClientHello: the listener must not park in the
+    // TLS accept future where it cannot observe the shutdown signal.
+    let mut client = TcpStream::connect(listen_on).await.unwrap();
+    let mut byte = [0_u8; 1];
+    assert!(
+        time::timeout(Duration::from_millis(200), client.read(&mut byte))
+            .await
+            .is_err(),
+        "incomplete TLS handshake should not produce a response"
+    );
+
+    assert_eq!(unsafe { libc::kill(child.child().id() as i32, libc::SIGTERM) }, 0);
+
+    let read = time::timeout(Duration::from_secs(5), client.read(&mut byte))
+        .await
+        .expect("stalled TLS handshake kept the proxy alive after SIGTERM")
+        .unwrap();
+    assert_eq!(read, 0, "proxy did not close the stalled TLS connection");
+
+    let status = child.wait_bounded(Duration::from_secs(10)).await;
+    assert!(status.success(), "proxy exited with {status}");
 }

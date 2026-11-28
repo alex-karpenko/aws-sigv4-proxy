@@ -15,6 +15,7 @@ use http::{
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
+    rt::{Read, Write},
     server::conn::http1,
     service::Service,
 };
@@ -230,6 +231,31 @@ impl Service<Request<Incoming>> for ProxyHandler {
     }
 }
 
+async fn serve_connection<I>(io: I, handler: Arc<ProxyHandler>, mut rx: ShutdownReceiver)
+where
+    I: Read + Write + Unpin + Send + 'static,
+{
+    let mut connection = Box::pin(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .serve_connection(io, handler),
+    );
+    select! {
+        result = &mut connection => {
+            if let Err(err) = result {
+                error!(error = ?err, "Error serving connection");
+            }
+        }
+        _ = wait_for_shutdown(&mut rx) => {
+            debug!("shutdown signal received; draining connection");
+            connection.as_mut().graceful_shutdown();
+            if let Err(err) = connection.await {
+                error!(error = ?err, "Error serving connection");
+            }
+        }
+    }
+}
+
 pub async fn listener(
     cfg: &Config,
     credentials_provider: CachedCredentialsProvider,
@@ -263,60 +289,27 @@ pub async fn listener(
                     let mut rx = cloned_rx.clone();
 
                     if let Some(tls_acceptor) = tls_acceptor.clone() {
-                        let stream = tls_acceptor.accept(stream).await;
-                        let stream = match stream {
-                            Ok(stream) => stream,
-                            Err(err) => {
-                                warn!(error = ?err, "Error accepting TLS connection");
-                                continue;
-                            }
-                        };
-
-                        let io = TokioIo::new(stream);
                         task::spawn(async move {
-                            let mut connection = Box::pin(
-                                http1::Builder::new()
-                                    .timer(TokioTimer::new())
-                                    .serve_connection(io, handler),
-                            );
-                            select! {
-                                result = &mut connection => {
-                                    if let Err(err) = result {
-                                        error!(error = ?err, "Error serving connection");
+                            let stream = select! {
+                                result = tls_acceptor.accept(stream) => {
+                                    match result {
+                                        Ok(stream) => stream,
+                                        Err(err) => {
+                                            warn!(error = ?err, "Error accepting TLS connection");
+                                            return;
+                                        }
                                     }
                                 }
                                 _ = wait_for_shutdown(&mut rx) => {
-                                    debug!("shutdown signal received; draining connection");
-                                    connection.as_mut().graceful_shutdown();
-                                    if let Err(err) = connection.await {
-                                        error!(error = ?err, "Error serving connection");
-                                    }
+                                    debug!("shutdown signal received during TLS handshake");
+                                    return;
                                 }
-                            }
+                            };
+
+                            serve_connection(TokioIo::new(stream), handler, rx).await;
                         });
                     } else {
-                        let io = TokioIo::new(stream);
-                        task::spawn(async move {
-                            let mut connection = Box::pin(
-                                http1::Builder::new()
-                                    .timer(TokioTimer::new())
-                                    .serve_connection(io, handler),
-                            );
-                            select! {
-                                result = &mut connection => {
-                                    if let Err(err) = result {
-                                        error!(error = ?err, "Error serving connection");
-                                    }
-                                }
-                                _ = wait_for_shutdown(&mut rx) => {
-                                    debug!("shutdown signal received; draining connection");
-                                    connection.as_mut().graceful_shutdown();
-                                    if let Err(err) = connection.await {
-                                        error!(error = ?err, "Error serving connection");
-                                    }
-                                }
-                            }
-                        });
+                        task::spawn(serve_connection(TokioIo::new(stream), handler, rx));
                     }
                 }
                 _ = rx.changed() => {
