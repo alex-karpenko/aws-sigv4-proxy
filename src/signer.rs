@@ -1,6 +1,9 @@
 use crate::{config::Config, credentials::CachedCredentialsProvider};
 use aws_sigv4::{
-    http_request::{PayloadChecksumKind, SignableRequest, SigningInstructions, SigningSettings, sign},
+    http_request::{
+        PayloadChecksumKind, PercentEncodingMode, SignableRequest, SigningInstructions, SigningSettings,
+        UriPathNormalizationMode, sign,
+    },
     sign::v4,
 };
 use std::{
@@ -28,6 +31,12 @@ impl ProxySigner {
         let mut signing_settings = SigningSettings::default();
         signing_settings.expires_in = Some(signature_lifetime);
         signing_settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        if service == "s3" {
+            // S3 signs the URI exactly as sent: no RFC 3986 normalization and
+            // no second encoding pass over existing percent escapes.
+            signing_settings.percent_encoding_mode = PercentEncodingMode::Single;
+            signing_settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        }
 
         Self {
             service,
@@ -187,6 +196,37 @@ mod tests {
 
         // `expires_in` is only honored by presigning; header signing must not add X-Amz-Expires.
         assert!(header(&headers, "x-amz-expires").is_none());
+    }
+
+    #[tokio::test]
+    async fn signs_s3_uris_without_normalizing_or_double_encoding() {
+        let signer = signer_with_static_credentials("s3", "us-east-1", None).await;
+        let instructions = signer
+            .sign(
+                SignableRequest::new(
+                    "GET",
+                    "https://s3.us-east-1.amazonaws.com/bucket/a%20b//c",
+                    std::iter::empty::<(&str, &str)>(),
+                    SignableBody::Bytes(&[]),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let headers = instructions
+            .headers()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+            .collect::<Vec<_>>();
+
+        // Independent SigV4 calculation for canonical URI `/bucket/a%20b//c`.
+        assert_eq!(
+            header(&headers, "authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20231114/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+                 Signature=effefddf4591300a6802612f84540512cfca8f9e6ec1c340d59bebd31eac45c7"
+            )
+        );
     }
 
     #[tokio::test]

@@ -11,6 +11,16 @@ pub type ShutdownReceiver = watch::Receiver<bool>;
 /// Alias for a shutdown channel sender type
 pub type ShutdownSender = watch::Sender<bool>;
 
+/// Waits until shutdown is requested, including when the receiver was cloned
+/// after the signal was already sent.
+pub async fn wait_for_shutdown(rx: &mut ShutdownReceiver) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Holds handlers to all expected sources
 #[derive(Debug)]
 pub struct SignalHandler {

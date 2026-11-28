@@ -120,6 +120,66 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
 }
 
 #[tokio::test]
+async fn proxy_signature_validates_s3_uri_rules_for_encoded_keys() {
+    let (upstream, mut requests, upstream_handle) = start_signature_validating_upstream().await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let mut client = FramedClient::connect(config.listen_on).await;
+    let response = client
+        .request("GET /bucket/a%20b//c HTTP/1.1\r\nHost: client.example\r\n\r\n")
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("valid"), "{response}");
+
+    let captured = requests.recv().await.unwrap();
+    assert_eq!(
+        captured.parts.uri.path_and_query().unwrap().as_str(),
+        "/bucket/a%20b//c"
+    );
+    let authorization = captured
+        .parts
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let amz_date = captured
+        .parts
+        .headers
+        .get("x-amz-date")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let checksum = captured
+        .parts
+        .headers
+        .get("x-amz-content-sha256")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Generic SigV4 would normalize `//` and double-encode `%20`. Replaying
+    // the signature against that transformed path must fail under S3 rules.
+    let normalized = format!(
+        "GET /bucket/a%2520b/c HTTP/1.1\r\nHost: {upstream}\r\nAuthorization: {authorization}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {checksum}\r\n\r\n"
+    );
+    let mut direct = FramedClient::connect(upstream).await;
+    let negative_control = direct.request(&normalized).await;
+    assert!(
+        negative_control.starts_with("HTTP/1.1 403 Forbidden"),
+        "{negative_control}"
+    );
+    let _ = requests.recv().await.unwrap();
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
 async fn hop_by_hop_headers_are_not_forwarded_upstream() {
     let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
     let config = test_config(format!("http://{upstream}"));

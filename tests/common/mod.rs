@@ -227,7 +227,10 @@ pub async fn start_signature_validating_upstream() -> (
 ) {
     use aws_credential_types::Credentials;
     use aws_sigv4::{
-        http_request::{PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign},
+        http_request::{
+            PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+            UriPathNormalizationMode, sign,
+        },
         sign::v4,
     };
     use aws_smithy_runtime_api::client::identity::Identity;
@@ -276,6 +279,9 @@ pub async fn start_signature_validating_upstream() -> (
         let mut settings = SigningSettings::default();
         settings.expires_in = Some(Duration::from_secs(30));
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        // Match the S3 SDK: sign the URI exactly as received.
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
         let Ok(params) = v4::SigningParams::builder()
             .identity(&identity)
             .region("us-east-1")

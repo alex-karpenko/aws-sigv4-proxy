@@ -99,6 +99,37 @@ async fn start_slow_upstream(delay: Duration) -> (SocketAddr, oneshot::Receiver<
     (addr, request_received_rx, handle)
 }
 
+async fn read_framed_response(stream: &mut TcpStream) -> String {
+    let response = time::timeout(Duration::from_secs(10), async {
+        let mut response = Vec::new();
+        let mut byte = [0_u8; 1];
+        loop {
+            stream.read_exact(&mut byte).await.unwrap();
+            response.push(byte[0]);
+            if response.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        let headers = String::from_utf8_lossy(&response);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0_u8; content_length];
+        stream.read_exact(&mut body).await.unwrap();
+        response.extend_from_slice(&body);
+        response
+    })
+    .await
+    .expect("timed out reading proxied response");
+    String::from_utf8_lossy(&response).into_owned()
+}
+
 #[tokio::test]
 async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
     let (upstream, request_received, upstream_handle) = start_slow_upstream(Duration::from_millis(500)).await;
@@ -128,19 +159,13 @@ async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
 
     wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port), &mut child).await;
 
-    let client = tokio::spawn(async move {
-        let mut stream = TcpStream::connect(listen_on).await.unwrap();
-        stream
-            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
-            .await
-            .expect("timed out reading proxied response")
-            .unwrap();
-        String::from_utf8_lossy(&response).into_owned()
-    });
+    // Deliberately omit `Connection: close` and keep the socket open while the
+    // process shuts down. Graceful shutdown must close the connection itself.
+    let mut client = TcpStream::connect(listen_on).await.unwrap();
+    client
+        .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
 
     time::timeout(Duration::from_secs(5), request_received)
         .await
@@ -148,12 +173,10 @@ async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
         .unwrap();
     assert_eq!(unsafe { libc::kill(child.child().id() as i32, libc::SIGTERM) }, 0);
 
-    let response = time::timeout(Duration::from_secs(10), client)
-        .await
-        .expect("in-flight request did not finish during shutdown")
-        .unwrap();
+    let response = read_framed_response(&mut client).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
+    // `client` is still open here: the proxy must drain it and exit anyway.
     let status = child.wait_bounded(Duration::from_secs(10)).await;
     assert!(status.success(), "proxy exited with {status}");
     upstream_handle.await.unwrap();

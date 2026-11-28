@@ -1,6 +1,10 @@
 use std::net::SocketAddr;
 
-use crate::{config::Config, request_id, signals::ShutdownReceiver};
+use crate::{
+    config::Config,
+    request_id,
+    signals::{ShutdownReceiver, wait_for_shutdown},
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::{
@@ -57,11 +61,10 @@ pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<
                     let (stream, addr) = accepted?;
                     debug!(from=%addr, "accepted connection");
 
-                    let rx = cloned_rx.clone();
+                    let mut rx = cloned_rx.clone();
                     let header_name = request_id_header.clone();
                     let io = TokioIo::new(stream);
                     task::spawn(async move {
-                        let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
                         let service = service_fn(move |req: Request<Incoming>| {
                             let header_name = header_name.clone();
                             let request_id = request_id::from_headers(req.headers(), &header_name);
@@ -73,11 +76,24 @@ pub async fn listener(cfg: &Config, mut rx: ShutdownReceiver) -> anyhow::Result<
                             }
                             .instrument(span)
                         });
-                        if let Err(err) = http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .serve_connection(io, service)
-                            .await {
-                                error!(error = ?err, "Error serving connection");
+                        let mut connection = Box::pin(
+                            http1::Builder::new()
+                                .timer(TokioTimer::new())
+                                .serve_connection(io, service),
+                        );
+                        select! {
+                            result = &mut connection => {
+                                if let Err(err) = result {
+                                    error!(error = ?err, "Error serving connection");
+                                }
+                            }
+                            _ = wait_for_shutdown(&mut rx) => {
+                                debug!("shutdown signal received; draining connection");
+                                connection.as_mut().graceful_shutdown();
+                                if let Err(err) = connection.await {
+                                    error!(error = ?err, "Error serving connection");
+                                }
+                            }
                         }
                     });
                 }

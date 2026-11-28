@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     credentials::CachedCredentialsProvider,
     request_id,
-    signals::ShutdownReceiver,
+    signals::{ShutdownReceiver, wait_for_shutdown},
     signer::ProxySigner,
 };
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
@@ -260,7 +260,7 @@ pub async fn listener(
                     debug!(from=%addr, "accepted connection");
 
                     let handler = req_handler.clone();
-                    let rx = cloned_rx.clone();
+                    let mut rx = cloned_rx.clone();
 
                     if let Some(tls_acceptor) = tls_acceptor.clone() {
                         let stream = tls_acceptor.accept(stream).await;
@@ -274,25 +274,47 @@ pub async fn listener(
 
                         let io = TokioIo::new(stream);
                         task::spawn(async move {
-                            let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            if let Err(err) = http1::Builder::new()
-                                .timer(TokioTimer::new())
-                                .serve_connection(io, handler)
-                                .await
-                            {
-                                error!(error = ?err, "Error serving connection");
+                            let mut connection = Box::pin(
+                                http1::Builder::new()
+                                    .timer(TokioTimer::new())
+                                    .serve_connection(io, handler),
+                            );
+                            select! {
+                                result = &mut connection => {
+                                    if let Err(err) = result {
+                                        error!(error = ?err, "Error serving connection");
+                                    }
+                                }
+                                _ = wait_for_shutdown(&mut rx) => {
+                                    debug!("shutdown signal received; draining connection");
+                                    connection.as_mut().graceful_shutdown();
+                                    if let Err(err) = connection.await {
+                                        error!(error = ?err, "Error serving connection");
+                                    }
+                                }
                             }
                         });
                     } else {
                         let io = TokioIo::new(stream);
                         task::spawn(async move {
-                            let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            if let Err(err) = http1::Builder::new()
-                                .timer(TokioTimer::new())
-                                .serve_connection(io, handler)
-                                .await
-                            {
-                                error!(error = ?err, "Error serving connection");
+                            let mut connection = Box::pin(
+                                http1::Builder::new()
+                                    .timer(TokioTimer::new())
+                                    .serve_connection(io, handler),
+                            );
+                            select! {
+                                result = &mut connection => {
+                                    if let Err(err) = result {
+                                        error!(error = ?err, "Error serving connection");
+                                    }
+                                }
+                                _ = wait_for_shutdown(&mut rx) => {
+                                    debug!("shutdown signal received; draining connection");
+                                    connection.as_mut().graceful_shutdown();
+                                    if let Err(err) = connection.await {
+                                        error!(error = ?err, "Error serving connection");
+                                    }
+                                }
                             }
                         });
                     }
