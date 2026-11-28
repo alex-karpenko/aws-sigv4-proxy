@@ -144,6 +144,7 @@ mod tests {
         provider: SharedCredentialsProvider,
     ) -> CachedCredentialsProvider {
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
             .credentials_provider(provider.clone())
             .time_source(time_source)
             .sleep_impl(sleep_impl)
