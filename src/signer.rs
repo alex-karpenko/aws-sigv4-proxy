@@ -24,9 +24,9 @@ pub struct ProxySigner {
 
 impl ProxySigner {
     pub fn new(config: &Config, credentials_provider: CachedCredentialsProvider) -> Self {
-        // DNS aliases such as `s3-fips` and `bedrock-runtime-fips` must be
-        // canonicalized before they reach the signer, otherwise the credential
-        // scope is wrong and S3 URI rules are skipped.
+        // Config resolution already canonicalizes DNS aliases; repeat it here
+        // for signers constructed directly from a Config so the credential
+        // scope stays consistent in every path.
         let service = crate::config::signing_service_from_endpoint(config.service.as_ref().unwrap()).to_owned();
         let region = config.region.as_ref().unwrap().clone();
         let signature_lifetime = Duration::from_secs(config.signature_lifetime.unwrap_or(config.request_timeout));

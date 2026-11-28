@@ -143,7 +143,7 @@ impl Config {
 
     fn get_service(&self, region: &str) -> anyhow::Result<String> {
         if let Some(service) = &self.service {
-            Ok(service.clone())
+            Ok(signing_service_from_endpoint(service).to_owned())
         } else if let Some(service) = self.resolve_service_from_url(region) {
             Ok(service)
         } else {
@@ -380,6 +380,13 @@ mod tests {
     #[case("https://ec2.eu-west-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://eu-west-1.ec2.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-central-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
+    #[case("https://s3-fips.us-east-1.amazonaws.com", "us-east-1", Some("s3-fips"), Some("s3"))]
+    #[case(
+        "https://bedrock-runtime-fips.us-east-1.api.aws",
+        "us-east-1",
+        Some("bedrock-runtime-fips"),
+        Some("bedrock")
+    )]
     #[case(
         "https://123456789012.s3-control.dualstack.us-east-1.amazonaws.com",
         "us-east-1",
@@ -434,6 +441,15 @@ mod tests {
 
         let config = config.apply_aws_config(&aws_config).await.unwrap();
         assert_eq!(config.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(config.service.as_deref(), Some("s3"));
+    }
+
+    #[tokio::test]
+    async fn apply_aws_config_canonicalizes_explicit_service() {
+        let config = Config::for_tests("http://localhost", Some("s3-fips"), None);
+        let aws_config = SdkConfig::builder().region(Region::new("us-east-1")).build();
+
+        let config = config.apply_aws_config(&aws_config).await.unwrap();
         assert_eq!(config.service.as_deref(), Some("s3"));
     }
 }
