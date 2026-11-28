@@ -7,7 +7,7 @@ use crate::{
 use aws_credential_types::provider::ProvideCredentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
-    Request, Response, Uri,
+    Request, Response, StatusCode, Uri,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
@@ -40,6 +40,7 @@ pub struct ProxyHandler {
     target_scheme: Scheme,
     target_authority: Authority,
     client: HttpsClient,
+    request_timeout: Duration,
 }
 
 impl ProxyHandler {
@@ -53,10 +54,11 @@ impl ProxyHandler {
             target_scheme: forward_to.scheme().unwrap().clone(),
             target_authority: forward_to.authority().unwrap().clone(),
             client,
+            request_timeout: Duration::from_secs(config.request_timeout),
         })
     }
 
-    async fn handle(self, parts: Parts, body: Bytes) -> anyhow::Result<Response<Incoming>> {
+    async fn handle(self, parts: Parts, body: Bytes) -> anyhow::Result<Response<Full<Bytes>>> {
         let original_path_and_query = parts
             .uri
             .path_and_query()
@@ -101,12 +103,32 @@ impl ProxyHandler {
         signing_instructions.apply_to_request_http1x(&mut signed_request);
         debug!(?signed_request);
 
-        Ok(self.client.request(signed_request).await?)
+        match time::timeout(self.request_timeout, async {
+            let response = self.client.request(signed_request).await?;
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>(Response::from_parts(parts, Full::new(bytes)))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                warn!("Upstream request timed out");
+                error_response(StatusCode::GATEWAY_TIMEOUT)
+            }
+        }
     }
 }
 
+fn error_response(status: StatusCode) -> anyhow::Result<Response<Full<Bytes>>> {
+    Ok(Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_LENGTH, 0)
+        .body(Full::new(Bytes::new()))?)
+}
+
 impl Service<Request<Incoming>> for ProxyHandler {
-    type Response = Response<Incoming>;
+    type Response = Response<Full<Bytes>>;
     type Error = anyhow::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -114,7 +136,16 @@ impl Service<Request<Incoming>> for ProxyHandler {
         let handler = self.clone();
         let (parts, body) = req.into_parts();
 
-        Box::pin(async move { handler.handle(parts, body.collect().await?.to_bytes()).await })
+        Box::pin(async move {
+            let body = match time::timeout(handler.request_timeout, body.collect()).await {
+                Ok(result) => result?.to_bytes(),
+                Err(_) => {
+                    warn!("Timed out reading request body");
+                    return error_response(StatusCode::REQUEST_TIMEOUT);
+                }
+            };
+            handler.handle(parts, body).await
+        })
     }
 }
 
@@ -124,7 +155,6 @@ pub async fn listener(
     mut rx: ShutdownReceiver,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let req_handler = Arc::new(ProxyHandler::new(cfg, credentials_provider)?);
-    let cfg_timeout = Duration::from_secs(cfg.request_timeout);
     let tcp_listener = TcpListener::bind(cfg.listen_on).await?;
     let tls_acceptor = if let (Some(cert), Some(key)) = (cfg.cert.clone(), cfg.key.clone()) {
         let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
@@ -164,37 +194,25 @@ pub async fn listener(
                         let io = TokioIo::new(stream);
                         task::spawn(async move {
                             let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            match time::timeout(cfg_timeout, http1::Builder::new()
+                            if let Err(err) = http1::Builder::new()
                                 .timer(TokioTimer::new())
-                                .serve_connection(io, handler))
-                                .await {
-                                    Ok(result) => {
-                                        if let Err(err) = result {
-                                            error!(error = ?err, "Error serving connection");
-                                        }
-                                    },
-                                    Err(_) => {
-                                        error!("Timeout serving connection");
-                                    }
-                                }
+                                .serve_connection(io, handler)
+                                .await
+                            {
+                                error!(error = ?err, "Error serving connection");
+                            }
                         });
                     } else {
                         let io = TokioIo::new(stream);
                         task::spawn(async move {
                             let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            match time::timeout(cfg_timeout, http1::Builder::new()
+                            if let Err(err) = http1::Builder::new()
                                 .timer(TokioTimer::new())
-                                .serve_connection(io, handler))
-                                .await {
-                                    Ok(result) => {
-                                        if let Err(err) = result {
-                                            error!(error = ?err, "Error serving connection");
-                                        }
-                                    },
-                                    Err(_) => {
-                                        error!("Timeout serving connection");
-                                    }
-                                }
+                                .serve_connection(io, handler)
+                                .await
+                            {
+                                error!(error = ?err, "Error serving connection");
+                            }
                         });
                     }
                 }
@@ -220,10 +238,19 @@ mod tests {
         tests::LocalStack,
     };
     use aws_config::SdkConfig;
+    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
     use aws_sdk_s3::primitives::{ByteStream, SdkBody};
     use http::Method;
     use rustls::crypto::CryptoProvider;
-    use tokio::sync::OnceCell;
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, SocketAddr},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::{OnceCell, watch},
+    };
 
     async fn init() {
         static INITED: OnceCell<()> = OnceCell::const_new();
@@ -264,6 +291,43 @@ mod tests {
         }
     }
 
+    fn free_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    fn start_slow_upstream(delay: Duration) -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(delay);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+        addr
+    }
+
+    async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
+        let credentials = Credentials::new("test", "test", None, None, "test");
+        let provider = Box::new(SharedCredentialsProvider::new(credentials));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = listener(config, provider, shutdown_rx).await.unwrap();
+        (shutdown_tx, handle)
+    }
+
+    async fn read_response(stream: &mut TcpStream) -> String {
+        let mut response = Vec::new();
+        time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     pub async fn get_test_local_config(
         service: Option<String>,
         region: Option<String>,
@@ -298,6 +362,61 @@ mod tests {
             .await?;
 
         Ok(client)
+    }
+
+    #[tokio::test]
+    async fn test_upstream_timeout_returns_504() {
+        init().await;
+
+        let upstream_addr = start_slow_upstream(Duration::from_secs(3));
+        let mut config = get_raw_test_config(
+            format!("http://{upstream_addr}"),
+            Some("s3".to_string()),
+            Some("us-east-1".to_string()),
+        );
+        config.listen_on = free_addr();
+        config.request_timeout = 1;
+        config.connect_timeout = 1;
+
+        let (_shutdown_tx, handle) = start_proxy(&config).await;
+
+        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 504 Gateway Timeout"), "{response}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_incomplete_body_returns_408() {
+        init().await;
+
+        let upstream_addr = start_slow_upstream(Duration::from_secs(3));
+        let mut config = get_raw_test_config(
+            format!("http://{upstream_addr}"),
+            Some("s3".to_string()),
+            Some("us-east-1".to_string()),
+        );
+        config.listen_on = free_addr();
+        config.request_timeout = 1;
+
+        let (_shutdown_tx, handle) = start_proxy(&config).await;
+
+        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+        stream
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial")
+            .await
+            .unwrap();
+
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+
+        handle.abort();
     }
 
     #[tokio::test]
