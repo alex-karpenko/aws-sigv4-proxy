@@ -185,6 +185,7 @@ async fn dynamodb_items_round_trip_through_proxy() {
         .get_item()
         .table_name(&table)
         .key("pk", AttributeValue::S("item-1".into()))
+        .consistent_read(true)
         .send()
         .await
         .unwrap();

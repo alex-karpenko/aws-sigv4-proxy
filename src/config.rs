@@ -233,16 +233,17 @@ impl Config {
 
 /// Maps an endpoint hostname label to the SigV4 signing service name.
 ///
-/// A few AWS endpoints use a service code in DNS that differs from the name
-/// required in the SigV4 credential scope. Endpoint inference and explicit
-/// `--service` values are both canonicalized through this mapping.
+/// FIPS endpoints keep `-fips` in DNS but sign with the base service name.
+/// A few services also use a DNS code that differs from the credential-scope
+/// name. Endpoint inference and explicit `--service` values are both
+/// canonicalized through this mapping.
 pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
+    let service = service.strip_suffix("-fips").unwrap_or(service);
     match service {
-        // S3 Control, S3 Access Point and S3 FIPS DNS aliases sign with the
-        // S3 service name.
-        "s3-control" | "s3-control-fips" | "s3-accesspoint" | "s3-accesspoint-fips" | "s3-fips" => "s3",
-        // Bedrock Runtime endpoints, including FIPS, sign with Bedrock.
-        "bedrock-runtime" | "bedrock-runtime-fips" => "bedrock",
+        // S3 Control and S3 Access Point endpoints sign with S3.
+        "s3-control" | "s3-accesspoint" => "s3",
+        // Bedrock Runtime endpoints sign with Bedrock.
+        "bedrock-runtime" => "bedrock",
         _ => service,
     }
 }
@@ -362,6 +363,14 @@ mod tests {
     #[case("https://s3-fips.dualstack.us-east-1.amazonaws.com", "us-east-1", None, Some("s3"))]
     #[case("https://bedrock-runtime.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
     #[case("https://bedrock-runtime-fips.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
+    #[case("https://sqs-fips.us-east-1.api.aws", "us-east-1", None, Some("sqs"))]
+    #[case("https://sts-fips.us-east-1.api.aws", "us-east-1", None, Some("sts"))]
+    #[case(
+        "https://secretsmanager-fips.us-east-1.api.aws",
+        "us-east-1",
+        None,
+        Some("secretsmanager")
+    )]
     #[case(
         "https://bedrock-runtime.us-east-1.amazonaws.com",
         "us-east-1",
@@ -381,6 +390,7 @@ mod tests {
     #[case("https://eu-west-1.ec2.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-central-1.amazonaws.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://s3-fips.us-east-1.amazonaws.com", "us-east-1", Some("s3-fips"), Some("s3"))]
+    #[case("https://sqs-fips.us-east-1.api.aws", "us-east-1", Some("sqs-fips"), Some("sqs"))]
     #[case(
         "https://bedrock-runtime-fips.us-east-1.api.aws",
         "us-east-1",

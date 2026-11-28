@@ -198,6 +198,11 @@ mod tests {
             bedrock_alias.contains("/us-east-1/bedrock/aws4_request"),
             "{bedrock_alias}"
         );
+
+        let sqs_url = "https://sqs-fips.us-east-1.api.aws/123456789012/queue";
+        let sqs_alias = authorization_for("sqs-fips", sqs_url).await;
+        assert_eq!(sqs_alias, authorization_for("sqs", sqs_url).await);
+        assert!(sqs_alias.contains("/us-east-1/sqs/aws4_request"), "{sqs_alias}");
     }
 
     #[tokio::test]

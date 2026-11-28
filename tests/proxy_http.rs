@@ -3,8 +3,27 @@ mod common;
 use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider};
 use common::*;
 use http::StatusCode;
-use std::time::{Duration, SystemTime};
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener},
+    time::{Duration, SystemTime},
+};
 use tokio::{sync::mpsc, task::JoinSet};
+
+fn start_raw_upstream(response: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    addr
+}
 
 async fn recv_captured(requests: &mut mpsc::Receiver<CapturedRequest>) -> CapturedRequest {
     tokio::time::timeout(Duration::from_secs(3), requests.recv())
@@ -99,6 +118,99 @@ async fn proxy_session_token_replaces_callers_token() {
 
     handle.abort();
     upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn chunked_request_body_is_forwarded_as_identity() {
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "POST /bucket/key HTTP/1.1\r\nHost: client.example\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nd\r\nhello chunked\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
+    assert_eq!(std::str::from_utf8(&captured.body).unwrap(), "hello chunked");
+    assert!(!captured.parts.headers.contains_key("transfer-encoding"));
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn unsupported_request_transfer_coding_is_rejected() {
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "POST /bucket/key HTTP/1.1\r\nHost: client.example\r\nTransfer-Encoding: gzip, chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n9\r\ngzipbytes\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("unsupported transfer coding: gzip"),
+        "{response}"
+    );
+    assert!(requests.try_recv().is_err(), "rejected request reached upstream");
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn chunked_response_body_is_forwarded_as_identity() {
+    let upstream = start_raw_upstream(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nd\r\nhello chunked\r\n0\r\n\r\n",
+    );
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "GET /bucket/key HTTP/1.1\r\nHost: client.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("transfer-encoding"),
+        "{response}"
+    );
+    assert!(response.ends_with("hello chunked"), "{response}");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn unsupported_response_transfer_coding_is_rejected() {
+    let upstream = start_raw_upstream(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n9\r\ngzipbytes\r\n0\r\n\r\n",
+    );
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "GET /bucket/key HTTP/1.1\r\nHost: client.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("unsupported upstream transfer coding: gzip"),
+        "{response}"
+    );
+    assert!(!response.ends_with("gzipbytes"), "{response}");
+
+    handle.abort();
 }
 
 #[tokio::test]

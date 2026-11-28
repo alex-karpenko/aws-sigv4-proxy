@@ -83,6 +83,18 @@ impl ProxyHandler {
             .build()?;
         debug!(?uri);
 
+        // Hyper removes chunked framing but leaves earlier transfer codings
+        // applied to the collected body. Forwarding those bytes as identity
+        // would corrupt the payload and invalidate the signature.
+        let codings = remaining_transfer_codings(&parts.headers);
+        if !codings.is_empty() {
+            warn!(?codings, "Rejecting request with unsupported transfer coding");
+            return error_response_with_body(
+                StatusCode::BAD_REQUEST,
+                &format!("unsupported transfer coding: {}", codings.join(", ")),
+            );
+        }
+
         // Hop-by-hop headers must not be forwarded to the upstream: they apply
         // only to this connection. Names listed in `Connection` are hop-by-hop
         // as well, per RFC 9110.
@@ -128,6 +140,19 @@ impl ProxyHandler {
         match time::timeout(self.request_timeout, async {
             let response = self.client.request(signed_request).await?;
             let (mut parts, body) = response.into_parts();
+
+            // The same caveat applies to responses: only `chunked` framing is
+            // decoded by Hyper. Compressed bytes must not be relabelled as the
+            // identity body.
+            let codings = remaining_transfer_codings(&parts.headers);
+            if !codings.is_empty() {
+                warn!(?codings, "Rejecting upstream response with unsupported transfer coding");
+                return error_response_with_body(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("unsupported upstream transfer coding: {}", codings.join(", ")),
+                );
+            }
+
             let bytes = body.collect().await?.to_bytes();
             strip_hop_by_hop_headers(&mut parts.headers);
             Ok::<_, anyhow::Error>(Response::from_parts(parts, Full::new(bytes)))
@@ -141,6 +166,26 @@ impl ProxyHandler {
             }
         }
     }
+}
+
+/// Returns transfer codings that Hyper does not decode from the body.
+///
+/// Hyper removes `chunked` framing from HTTP/1 messages, but any earlier
+/// coding (for example `gzip`) is still applied to the collected bytes. Those
+/// bytes cannot be forwarded as an identity body.
+fn remaining_transfer_codings(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|value| match value.to_str() {
+            Ok(value) => value
+                .split(',')
+                .map(|coding| coding.split(';').next().unwrap_or(coding).trim().to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+            Err(_) => vec!["<invalid>".to_owned()],
+        })
+        .filter(|coding| coding != "chunked")
+        .collect()
 }
 
 /// Returns the header names listed in `Connection` headers, lowercased.
@@ -192,10 +237,15 @@ fn is_hop_by_hop(name: &str) -> bool {
 }
 
 fn error_response(status: StatusCode) -> anyhow::Result<Response<Full<Bytes>>> {
+    error_response_with_body(status, "")
+}
+
+fn error_response_with_body(status: StatusCode, message: &str) -> anyhow::Result<Response<Full<Bytes>>> {
     Ok(Response::builder()
         .status(status)
-        .header(http::header::CONTENT_LENGTH, 0)
-        .body(Full::new(Bytes::new()))?)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(http::header::CONTENT_LENGTH, message.len())
+        .body(Full::new(Bytes::copy_from_slice(message.as_bytes())))?)
 }
 
 impl Service<Request<Incoming>> for ProxyHandler {
@@ -369,6 +419,7 @@ mod tests {
     use crate::{config::Config, credentials::CachedCredentialsProvider};
     use aws_config::BehaviorVersion;
     use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
+    use http::HeaderValue;
     use rcgen::generate_simple_self_signed;
     use rustls::{crypto::CryptoProvider, pki_types::PrivatePkcs8KeyDer};
     use std::{
@@ -459,6 +510,21 @@ mod tests {
             let (header, value) = line.split_once(':')?;
             header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
         })
+    }
+
+    #[test]
+    fn detects_transfer_codings_left_on_the_body() {
+        let mut headers = HeaderMap::new();
+        assert!(remaining_transfer_codings(&headers).is_empty());
+
+        headers.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(remaining_transfer_codings(&headers).is_empty());
+
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("gzip, chunked"),
+        );
+        assert_eq!(remaining_transfer_codings(&headers), ["gzip"]);
     }
 
     #[tokio::test]
