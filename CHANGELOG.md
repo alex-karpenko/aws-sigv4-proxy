@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-11-28
+### Details
+#### Added
+- Add unique request id to debug logs by @alex-karpenko
+
+#### Changed
+- Refresh CI workflows and bump Rust toolchain to 1.100 by @alex-karpenko in [#27](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/27)
+
+#### Fixed
+- Refresh dependencies and allowlist unmaintained dev advisories by @alex-karpenko in [#23](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/23)
+- Return HTTP status on proxy timeouts by @alex-karpenko in [#25](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/25)
+- Resolve signing credentials through SDK identity cache by @alex-karpenko in [#29](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/29)
+
+#### Removed
+- Remove testcontainers after test run by @alex-karpenko in [#26](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/26)
+
 ## [0.1.13] - 2026-10-23
 ### Details
 #### Fixed
@@ -71,6 +87,7 @@ All notable changes to this project will be documented in this file.
 ## New Contributors
 * @alex-karpenko made their first contribution in [#1](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/1)
 
+[0.2.0]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.13..v0.2.0
 [0.1.13]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.12..v0.1.13
 [0.1.12]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.11..v0.1.12
 [0.1.11]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.10..v0.1.11
