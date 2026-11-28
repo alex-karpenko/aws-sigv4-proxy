@@ -106,8 +106,8 @@ mod tests {
         time::{Duration, SystemTime},
     };
     use tokio::{
-        sync::{Barrier, Notify},
-        task::{JoinSet, yield_now},
+        sync::{mpsc, watch},
+        task::JoinSet,
         time,
     };
 
@@ -270,26 +270,25 @@ mod tests {
         let (time_source, sleep_impl) = tick_advance_time_and_sleep();
         let time_source: SharedTimeSource = time_source.into_shared();
         let calls = Arc::new(AtomicUsize::new(0));
-        let provider_started = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Notify::new());
 
-        // Hold the first provider call open until every task has entered the
-        // cache. Otherwise this test could pass with one cold load followed by
-        // nine warm-cache hits even if concurrent misses were not coalesced.
+        // A watch gate stays open once released, so even a regression that
+        // starts two provider calls cannot leave `join_all` waiting forever.
+        let (release_tx, release_rx) = watch::channel(false);
+        let (provider_started_tx, mut provider_started_rx) = mpsc::unbounded_channel::<()>();
         let provider = SharedCredentialsProvider::new(provide_credentials_fn({
             let calls = calls.clone();
-            let provider_started = provider_started.clone();
-            let gate = gate.clone();
             let time_source = time_source.clone();
             move || {
                 let calls = calls.clone();
-                let provider_started = provider_started.clone();
-                let gate = gate.clone();
                 let time_source = time_source.clone();
+                let mut release_rx = release_rx.clone();
+                let provider_started_tx = provider_started_tx.clone();
                 async move {
                     let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    provider_started.fetch_add(1, Ordering::SeqCst);
-                    gate.notified().await;
+                    let _ = provider_started_tx.send(());
+                    while !*release_rx.borrow_and_update() {
+                        release_rx.changed().await.expect("credential gate was closed");
+                    }
                     Ok(Credentials::new(
                         format!("key-{call}"),
                         "secret",
@@ -302,33 +301,37 @@ mod tests {
         }));
         let cached = Arc::new(cached_provider(time_source, sleep_impl.into_shared(), provider).await);
 
-        let barrier = Arc::new(Barrier::new(TASKS));
-        let task_started = Arc::new(AtomicUsize::new(0));
+        // Signal when every resolution future is actually polled, rather than
+        // relying on scheduler yields to establish overlap.
+        let (polled_tx, mut polled_rx) = mpsc::unbounded_channel::<()>();
         let mut tasks = JoinSet::new();
         for _ in 0..TASKS {
             let cached = cached.clone();
-            let barrier = barrier.clone();
-            let task_started = task_started.clone();
+            let polled_tx = polled_tx.clone();
             tasks.spawn(async move {
-                barrier.wait().await;
-                task_started.fetch_add(1, Ordering::SeqCst);
-                cached.resolve_identity().await.unwrap()
+                let mut resolution = Box::pin(cached.resolve_identity());
+                std::future::poll_fn(move |cx| {
+                    let _ = polled_tx.send(());
+                    resolution.as_mut().poll(cx)
+                })
+                .await
+                .unwrap()
             });
         }
 
         time::timeout(Duration::from_secs(5), async {
-            while provider_started.load(Ordering::SeqCst) == 0 || task_started.load(Ordering::SeqCst) < TASKS {
-                yield_now().await;
+            for _ in 0..TASKS {
+                polled_rx.recv().await.expect("resolution task was dropped");
             }
+            provider_started_rx.recv().await.expect("provider was never called");
         })
         .await
         .expect("concurrent resolutions did not reach the identity cache");
-        for _ in 0..TASKS {
-            yield_now().await;
-        }
-        gate.notify_one();
+        release_tx.send(true).unwrap();
 
-        let identities = tasks.join_all().await;
+        let identities = time::timeout(Duration::from_secs(10), tasks.join_all())
+            .await
+            .expect("concurrent resolutions did not finish");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
             identities

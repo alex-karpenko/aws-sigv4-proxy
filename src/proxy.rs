@@ -153,15 +153,17 @@ fn is_forwardable_header(name: &HeaderName, connection_tokens: &HashSet<String>)
 /// client-facing connection.
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     let connection_tokens = connection_options(headers);
-    let mut filtered = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers.drain() {
-        if let Some(name) = name
-            && is_forwardable_header(&name, &connection_tokens)
-        {
-            filtered.append(name, value);
-        }
+    // `HeaderMap::drain` yields `None` for every value after the first one
+    // with the same name, so iterate by borrow to preserve repeated headers.
+    let retained = headers
+        .iter()
+        .filter(|(name, _)| is_forwardable_header(name, &connection_tokens))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    headers.clear();
+    for (name, value) in retained {
+        headers.append(name, value);
     }
-    *headers = filtered;
 }
 
 fn is_hop_by_hop(name: &str) -> bool {

@@ -86,6 +86,10 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
     let wrong_host = format!(
         "POST /bucket/key?x=1 HTTP/1.1\r\nHost: wrong.example\r\nAuthorization: {authorization}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {checksum}\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world"
     );
+    let bad_checksum = "0".repeat(64);
+    let wrong_checksum = format!(
+        "POST /bucket/key?x=1 HTTP/1.1\r\nHost: {upstream}\r\nAuthorization: {authorization}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {bad_checksum}\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world"
+    );
 
     let mut direct = FramedClient::connect(upstream).await;
     let negative_control = direct.request(&tampered).await;
@@ -99,6 +103,15 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
     assert!(
         wrong_host_response.starts_with("HTTP/1.1 403 Forbidden"),
         "{wrong_host_response}"
+    );
+    let _ = requests.recv().await.unwrap();
+
+    // Change only the payload checksum header; the verifier must reject the
+    // mismatch even though Authorization, host, path, query and body are intact.
+    let wrong_checksum_response = direct.request(&wrong_checksum).await;
+    assert!(
+        wrong_checksum_response.starts_with("HTTP/1.1 403 Forbidden"),
+        "{wrong_checksum_response}"
     );
     let _ = requests.recv().await.unwrap();
 
@@ -140,6 +153,8 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
             ("connection", "close, x-internal"),
             ("x-internal", "upstream-secret"),
             ("keep-alive", "timeout=5"),
+            ("x-multi", "one"),
+            ("x-multi", "two"),
         ],
     )
     .await;
@@ -154,6 +169,7 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
     for name in ["connection", "x-internal", "keep-alive"] {
         assert!(header_value(&first, name).is_none(), "{name} was forwarded to client");
     }
+    assert_eq!(header_values(&first, "x-multi"), ["one", "two"]);
     let _ = requests.recv().await.unwrap();
 
     // The client connection must remain usable even though the upstream

@@ -121,7 +121,7 @@ pub async fn start_capture_upstream_with_headers(
                         let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
                         *response.status_mut() = status;
                         for (name, value) in response_headers {
-                            response.headers_mut().insert(name, value);
+                            response.headers_mut().append(name, value);
                         }
                         Ok::<_, Infallible>(response)
                     }
@@ -158,6 +158,16 @@ pub fn header_value(response: &str, name: &str) -> Option<String> {
         let (header, value) = line.split_once(':')?;
         header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
     })
+}
+
+pub fn header_values(response: &str, name: &str) -> Vec<String> {
+    response
+        .lines()
+        .filter_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        })
+        .collect()
 }
 
 /// Raw HTTP/1.1 client that reads framed responses so multiple requests can be
@@ -238,34 +248,24 @@ pub async fn start_signature_validating_upstream() -> (
         Ok(SystemTime::try_from(DateTime::from_str(&iso, Format::DateTime)?)?)
     }
 
-    fn signature_is_valid(parts: &Parts, body: &[u8]) -> bool {
-        let Some(authorization) = parts
+    /// Returns the recomputed payload checksum when the signature matches.
+    fn signature_is_valid(parts: &Parts, body: &[u8]) -> Option<String> {
+        let authorization = parts
             .headers
             .get(http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-        else {
-            return false;
-        };
-        let Some(signed_headers) = authorization
+            .and_then(|value| value.to_str().ok())?;
+        let signed_headers = authorization
             .split("SignedHeaders=")
             .nth(1)
-            .and_then(|rest| rest.split(',').next())
-        else {
-            return false;
-        };
+            .and_then(|rest| rest.split(',').next())?;
         let signed_headers = signed_headers.split(';').collect::<Vec<_>>();
-        let Some(amz_date) = parts.headers.get("x-amz-date").and_then(|value| value.to_str().ok()) else {
-            return false;
-        };
-        let Some(host) = parts
+        let amz_date = parts.headers.get("x-amz-date").and_then(|value| value.to_str().ok())?;
+        let host = parts
             .headers
             .get(http::header::HOST)
-            .and_then(|value| value.to_str().ok())
-        else {
-            return false;
-        };
+            .and_then(|value| value.to_str().ok())?;
         let Ok(signing_time) = parse_amz_date(amz_date) else {
-            return false;
+            return None;
         };
 
         let expiry = signing_time + Duration::from_secs(3600);
@@ -284,7 +284,7 @@ pub async fn start_signature_validating_upstream() -> (
             .settings(settings)
             .build()
         else {
-            return false;
+            return None;
         };
         let params = params.into();
 
@@ -301,15 +301,23 @@ pub async fn start_signature_validating_upstream() -> (
             headers.map(|(name, value)| (name.as_str(), std::str::from_utf8(value.as_bytes()).unwrap_or(""))),
             SignableBody::Bytes(body),
         ) else {
-            return false;
+            return None;
         };
         let Ok((instructions, _)) = sign(signable, &params).map(|output| output.into_parts()) else {
-            return false;
+            return None;
         };
+
+        let authorization_matches = instructions
+            .headers()
+            .any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == authorization);
+        if !authorization_matches {
+            return None;
+        }
 
         instructions
             .headers()
-            .any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == authorization)
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-content-sha256"))
+            .map(|(_, value)| value.to_owned())
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -326,7 +334,16 @@ pub async fn start_signature_validating_upstream() -> (
                     async move {
                         let (parts, incoming) = req.into_parts();
                         let body = incoming.collect().await.unwrap().to_bytes();
-                        let valid = signature_is_valid(&parts, &body);
+                        let received_checksum = parts
+                            .headers
+                            .get("x-amz-content-sha256")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        let expected_checksum = signature_is_valid(&parts, &body);
+                        // The SDK canonicalization replaces x-amz-content-sha256
+                        // with the hash of the received body. Verify that the
+                        // header on the wire matches that recomputed value.
+                        let valid = expected_checksum.is_some() && expected_checksum == received_checksum;
                         tx.send(CapturedRequest { parts, body }).await.ok();
 
                         let response_body = if valid { "valid" } else { "invalid signature" };
