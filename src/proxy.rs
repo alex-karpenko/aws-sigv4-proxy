@@ -332,7 +332,7 @@ mod tests {
                 let mut buf = [0; 1024];
                 let _ = stream.read(&mut buf);
                 std::thread::sleep(delay);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                 let _ = stream.shutdown(Shutdown::Both);
             }
         });
@@ -347,7 +347,7 @@ mod tests {
                 let mut stream = stream;
                 let mut buf = [0; 1024];
                 let _ = stream.read(&mut buf);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                 let _ = stream.shutdown(Shutdown::Both);
             }
         });
