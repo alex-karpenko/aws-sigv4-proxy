@@ -43,6 +43,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 webpki-roots = "1.0.11"
 
 [dev-dependencies]
+dtor = "1.0.4"
 aws-sdk-s3 = { version = "1.155.0", default-features = false, features = [
     "behavior-version-latest",
     "default-https-client",
