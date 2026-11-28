@@ -1,0 +1,31 @@
+name: Optional real AWS smoke tests
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 9 * * 1"
+permissions:
+  contents: read
+
+jobs:
+  aws-smoke:
+    # Only trusted scheduled/manual runs; enable after provisioning a dedicated bucket and OIDC role.
+    if: vars.AWS_SMOKE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_SMOKE_REGION }}
+      AWS_PROXY_TEST_BUCKET: ${{ vars.AWS_SMOKE_BUCKET }}
+      AWS_PROXY_TEST_PREFIX: sigv4-proxy-tests
+      AWS_PROXY_TEST_ROLE_ARN: ${{ vars.AWS_SMOKE_SIGNING_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_SMOKE_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_SMOKE_REGION }}
+      - name: STS and S3 parity checks
+        run: cargo test --locked --features real-aws-tests --test aws_smoke -- --ignored

@@ -1,6 +1,7 @@
 use anyhow::{Error, Result};
 use aws_config::SdkConfig;
 use aws_credential_types::provider::SharedCredentialsProvider;
+use aws_smithy_async::time::SharedTimeSource;
 use aws_smithy_runtime::client::{
     auth::no_auth::{NO_AUTH_SCHEME_ID, NoAuthScheme},
     orchestrator::endpoints::StaticUriEndpointResolver,
@@ -25,6 +26,7 @@ pub struct CachedCredentialsProvider {
     identity_resolver: SharedIdentityResolver,
     runtime_components: RuntimeComponents,
     config_bag: ConfigBag,
+    time_source: SharedTimeSource,
 }
 
 impl CachedCredentialsProvider {
@@ -61,7 +63,7 @@ impl CachedCredentialsProvider {
             .with_identity_cache(Some(identity_cache.clone()))
             .with_identity_resolver(NO_AUTH_SCHEME_ID, identity_resolver.clone())
             .with_retry_strategy(Some(NeverRetryStrategy::new()))
-            .with_time_source(Some(time_source))
+            .with_time_source(Some(time_source.clone()))
             .with_sleep_impl(Some(sleep_impl))
             .build()?;
 
@@ -70,6 +72,7 @@ impl CachedCredentialsProvider {
             identity_resolver,
             runtime_components,
             config_bag,
+            time_source,
         })
     }
 
@@ -82,6 +85,10 @@ impl CachedCredentialsProvider {
             )
             .await
             .map_err(Error::from_boxed)
+    }
+
+    pub fn now(&self) -> std::time::SystemTime {
+        self.time_source.now()
     }
 }
 
@@ -145,6 +152,11 @@ mod tests {
     ) -> CachedCredentialsProvider {
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
+            .profile_files(
+                aws_runtime::env_config::file::EnvConfigFiles::builder()
+                    .with_contents(aws_runtime::env_config::file::EnvConfigFileKind::Config, "")
+                    .build(),
+            )
             .credentials_provider(provider.clone())
             .time_source(time_source)
             .sleep_impl(sleep_impl)
@@ -208,6 +220,11 @@ mod tests {
         }));
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
+            .profile_files(
+                aws_runtime::env_config::file::EnvConfigFiles::builder()
+                    .with_contents(aws_runtime::env_config::file::EnvConfigFileKind::Config, "")
+                    .build(),
+            )
             .credentials_provider(provider.clone())
             .time_source(time_source)
             .sleep_impl(sleep_impl)
@@ -248,5 +265,162 @@ mod tests {
             chain.iter().any(|message| message.contains("provider detail")),
             "{chain:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::error::CredentialsError};
+    use aws_smithy_async::{rt::sleep::TokioSleep, test_util::ManualTimeSource};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, SystemTime},
+    };
+
+    async fn cached(provider: SharedCredentialsProvider, clock: ManualTimeSource) -> Arc<CachedCredentialsProvider> {
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("us-east-1"))
+            .profile_files(
+                aws_runtime::env_config::file::EnvConfigFiles::builder()
+                    .with_contents(aws_runtime::env_config::file::EnvConfigFileKind::Config, "")
+                    .build(),
+            )
+            .credentials_provider(provider.clone())
+            .time_source(clock)
+            .sleep_impl(TokioSleep::new())
+            .identity_cache(
+                aws_smithy_runtime::client::identity::IdentityCache::lazy()
+                    .buffer_time(Duration::from_secs(60))
+                    .build(),
+            )
+            .load()
+            .await;
+        Arc::new(CachedCredentialsProvider::new(&config, provider).unwrap())
+    }
+
+    async fn burst(cached: Arc<CachedCredentialsProvider>, expected_key: &str) {
+        let mut tasks = tokio::task::JoinSet::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(32));
+        for _ in 0..32 {
+            let cached = cached.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                cached
+                    .resolve_identity()
+                    .await
+                    .unwrap()
+                    .data::<Credentials>()
+                    .unwrap()
+                    .access_key_id()
+                    .to_owned()
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap(), expected_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_load_and_refresh_are_coalesced() {
+        let clock = ManualTimeSource::new(SystemTime::now());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn({
+            let clock = clock.clone();
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                let clock = clock.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::task::yield_now().await;
+                    Ok(Credentials::new(
+                        format!("key-{n}"),
+                        "secret",
+                        Some(format!("token-{n}")),
+                        Some(aws_smithy_async::time::TimeSource::now(&clock) + Duration::from_secs(600)),
+                        "test",
+                    ))
+                }
+            }
+        }));
+        let cached = cached(provider, clock.clone()).await;
+        burst(cached.clone(), "key-1").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        clock.advance(Duration::from_secs(580));
+        burst(cached, "key-2").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn credentials_without_expiration_are_cached() {
+        let clock = ManualTimeSource::new(SystemTime::now());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Credentials::new("static", "secret", None, None, "test"))
+                }
+            }
+        }));
+        let cached = cached(provider, clock.clone()).await;
+        burst(cached.clone(), "static").await;
+        clock.advance(Duration::from_secs(120));
+        burst(cached, "static").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_load_can_recover_and_expired_credentials_are_not_reused() {
+        let clock = ManualTimeSource::new(SystemTime::now());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = SharedCredentialsProvider::new(provide_credentials_fn({
+            let clock = clock.clone();
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                let clock = clock.clone();
+                async move {
+                    match calls.fetch_add(1, Ordering::SeqCst) {
+                        1 => Ok(Credentials::new(
+                            "recovered",
+                            "secret",
+                            None,
+                            Some(aws_smithy_async::time::TimeSource::now(&clock) + Duration::from_secs(600)),
+                            "test",
+                        )),
+                        _ => Err(CredentialsError::not_loaded("provider unavailable")),
+                    }
+                }
+            }
+        }));
+        let cached = cached(provider, clock.clone()).await;
+        assert!(cached.resolve_identity().await.is_err());
+        assert_eq!(
+            cached
+                .resolve_identity()
+                .await
+                .unwrap()
+                .data::<Credentials>()
+                .unwrap()
+                .access_key_id(),
+            "recovered"
+        );
+        clock.advance(Duration::from_secs(700));
+        assert!(cached.resolve_identity().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn incomplete_sdk_config_returns_an_error() {
+        let provider = SharedCredentialsProvider::new(Credentials::new("test", "test", None, None, "test"));
+        assert!(CachedCredentialsProvider::new(&SdkConfig::builder().build(), provider).is_err());
     }
 }

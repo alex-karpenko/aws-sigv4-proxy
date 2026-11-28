@@ -54,7 +54,7 @@ Options:
       --request-timeout <REQUEST_TIMEOUT>
           Proxy request timeout in seconds [default: 30]
       --signature-lifetime <SIGNATURE_LIFETIME>
-          Signature expiration timeout in seconds
+          Credential refresh look-ahead in seconds (legacy name; does not expire header signatures)
       --ca <CA>
           Path to a custom root CA bundle file (use system bundle by default)
       --no-verify-ssl
@@ -72,8 +72,10 @@ Options:
 ```
 
 #### `--forward-to`
-The only mandatory parameter is URL of the AWS service to forward signed requests to.
-For example, URL of the OpenSearch VPC endpoint or S3 bucket root.
+The only mandatory parameter is the HTTP or HTTPS origin of the AWS service to
+forward signed requests to, for example an OpenSearch VPC endpoint or an S3
+endpoint. Supply only the scheme, hostname, and optional port. Paths and queries
+come from the caller; a base path, query, or user information is rejected.
 
 #### `--service`, `--region`
 
@@ -93,7 +95,9 @@ Another way to achieve this is to specify a role to assume in AWS config.
 #### `--listen-on`, `--utility-port`
 
 By default, proxy accepts requests on all host's IP addresses and port 8080.
-This may be overridden using `--listen-on` option.
+This may be overridden using `--listen-on`. Port `0` asks the OS to assign an
+available port; both listener addresses are written to the startup log. This also
+applies to `--utility-port`. IPv6 listen addresses use `[::1]:8080` syntax.
 
 Utility port is used to response on health checks on `/health` path
 and to provide Prometheus metrics on `/metrics` path (isn't implemented yet).
@@ -102,13 +106,16 @@ and to provide Prometheus metrics on `/metrics` path (isn't implemented yet).
 
 Connect timeout (in seconds) defines maximum time from opening connection to the target service endpoint up to accepting it by remote.
 
-Request timeout (in seconds) is a maximum time from accepting request by remote up to getting response.
+Request timeout bounds reading the incoming request body and, separately,
+resolving credentials, signing, and receiving the complete upstream response.
+Incomplete request bodies return 408; upstream/signing timeouts return 504.
 
 #### `--signature-lifetime`
 
-Signature expiration time isn't limited by default. You can set it (in seconds) using this option.
-
-_Be careful_: this time shouldn't exceed lifetime of the current credentials or maximum time of the assumed role token.
+This legacy option adjusts the credential refresh look-ahead. It does not set an
+expiration on the Authorization header: the proxy uses header-based SigV4, and
+the SDK's `expires_in` setting applies only to presigned URLs. AWS enforces its
+own signature-age and credential-expiration rules.
 
 #### `--ca`, `--no-verify-ssl`
 
@@ -180,10 +187,21 @@ AWS credentials should be provided in any acceptable way [as AWS recommends](htt
 
 Anyway, with security reason, there is no way to provide credentials directly to `aws-sigv4-proxy`.
 
+## Testing
+
+See [the testing guide](tests/README.md) for the Docker-free suite, LocalStack
+service matrix with S3 signature verification, OpenSearch tests, and optional
+real-AWS smoke tests.
+
+The proxy buffers request and response bodies. It accepts ordinary HTTP chunked
+transfer encoding but rejects incoming `aws-chunked` payloads with 400 because
+re-signing embedded AWS chunk signatures is not supported. HTTP trailers are not
+forwarded. Header values that cannot be represented as UTF-8 return 400.
+
 ## TODO
 
 - [ ] Improve errors handling.
-- [ ] Improve unit tests.
+- [x] Expand unit, HTTP/TLS, and AWS service integration tests.
 - [ ] More and hard testing with real load in real environments.
 - [ ] Add metrics.
 

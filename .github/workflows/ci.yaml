@@ -8,38 +8,59 @@ permissions:
   contents: read
 env:
   CI: true
+  CARGO_TERM_COLOR: always
 
 jobs:
   ci:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        rust:
-          - stable
-          - beta
-
+        rust: [stable, beta]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        name: Setup toolchain
         with:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
-
       - name: Fmt
         run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Check
-        run: cargo build
-
+      - name: Clippy (including opt-in test targets)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Build
-        run: cargo build
+        run: cargo build --locked
+      - name: Unit, HTTP, TLS, utility, and binary tests (no Docker)
+        run: cargo test --locked --all-targets
 
-      - name: Test
-        run: cargo test
+  localstack-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LOCALSTACK_IMAGE_TAG: "4.14.0"
+      # This legacy image does not implement regular header-signature validation.
+      LOCALSTACK_VERIFY_SIGNATURES: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Protocol compatibility (also available to fork PRs)
+        run: cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+
+  localstack-signatures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Explain missing token
+        if: env.LOCALSTACK_AUTH_TOKEN == ''
+        run: echo '::notice::Signature validation requires the LOCALSTACK_AUTH_TOKEN repository secret. Compatibility tests run separately.'
+      - name: Current LocalStack with signature validation and negative controls
+        if: env.LOCALSTACK_AUTH_TOKEN != ''
+        run: cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+      - name: OpenSearch data-plane tests
+        if: env.LOCALSTACK_AUTH_TOKEN != '' && github.event_name != 'pull_request'
+        run: cargo test --locked --features localstack-tests --test localstack opensearch_index_search_and_bulk_ndjson -- --ignored
 
   docker-test:
     runs-on: ubuntu-latest

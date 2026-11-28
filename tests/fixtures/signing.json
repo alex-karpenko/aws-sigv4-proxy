@@ -1,0 +1,108 @@
+[
+  {
+    "name": "s3-preserves-path-and-sorts-duplicate-query",
+    "service": "s3",
+    "method": "GET",
+    "uri": "https://s3.us-east-1.amazonaws.com/bucket/a//./b/../c%20d/%25/%E2%98%83?z=last&a=two&a=one&empty=&acl",
+    "path": "/bucket/a//./b/../c%20d/%25/%E2%98%83",
+    "query": "a=one&a=two&acl=&empty=&z=last",
+    "headers": [],
+    "body_hex": "",
+    "token": null,
+    "canonical_request": "GET\n/bucket/a//./b/../c%20d/%25/%E2%98%83\na=one&a=two&acl=&empty=&z=last\nhost:s3.us-east-1.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20150830T123600Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=9aeeee5490e777c5553dab3f329cd076763d72f4bbe000486dae43ae36b0bd10"
+  },
+  {
+    "name": "dynamodb-json-session-token",
+    "service": "dynamodb",
+    "method": "POST",
+    "uri": "https://dynamodb.us-east-1.amazonaws.com/",
+    "path": "/",
+    "query": "",
+    "headers": [
+      [
+        "content-type",
+        "application/x-amz-json-1.0"
+      ],
+      [
+        "x-amz-target",
+        "DynamoDB_20120810.GetItem"
+      ]
+    ],
+    "body_hex": "7b225461626c654e616d65223a2250657473222c224b6579223a7b226964223a7b2253223a22736e6f776d616e227d7d7d",
+    "token": "temporary-session-token",
+    "canonical_request": "POST\n/\n\ncontent-type:application/x-amz-json-1.0\nhost:dynamodb.us-east-1.amazonaws.com\nx-amz-content-sha256:df19e0791d9a9422d2eaf3fb339205a31242db42e55d6f3d25c5228dbd98aa0c\nx-amz-date:20150830T123600Z\nx-amz-security-token:temporary-session-token\nx-amz-target:DynamoDB_20120810.GetItem\n\ncontent-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target\ndf19e0791d9a9422d2eaf3fb339205a31242db42e55d6f3d25c5228dbd98aa0c",
+    "expected_hash": "df19e0791d9a9422d2eaf3fb339205a31242db42e55d6f3d25c5228dbd98aa0c",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target, Signature=571fae889564acd15be5508a1e5a6bd9a4212ffbdf3e9ec4fe5a809efed3c0fd"
+  },
+  {
+    "name": "es-normalizes-and-double-encodes",
+    "service": "es",
+    "method": "POST",
+    "uri": "https://search.example.com/index%20name//./_search",
+    "path": "/index%2520name/_search",
+    "query": "",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "x-meta",
+        " one   two "
+      ],
+      [
+        "X-Meta",
+        "three"
+      ]
+    ],
+    "body_hex": "7b227175657279223a7b226d617463685f616c6c223a7b7d7d7d",
+    "token": null,
+    "canonical_request": "POST\n/index%2520name/_search\n\ncontent-type:application/json\nhost:search.example.com\nx-amz-content-sha256:baa6846b65b050d71831bb2e4cd6e6f1593902f6d82b16a6c1f9979d14cfcd12\nx-amz-date:20150830T123600Z\nx-meta:one two,three\n\ncontent-type;host;x-amz-content-sha256;x-amz-date;x-meta\nbaa6846b65b050d71831bb2e4cd6e6f1593902f6d82b16a6c1f9979d14cfcd12",
+    "expected_hash": "baa6846b65b050d71831bb2e4cd6e6f1593902f6d82b16a6c1f9979d14cfcd12",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/es/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-meta, Signature=201a9b70645b99b2547b4589645b0601d1b8efb0cc1a8e9bc37044e73bd3fbee"
+  },
+  {
+    "name": "binary-payload-and-nondefault-port",
+    "service": "s3",
+    "method": "PUT",
+    "uri": "http://localhost:4566/bucket/binary",
+    "path": "/bucket/binary",
+    "query": "",
+    "headers": [],
+    "body_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "token": "temporary-session-token",
+    "canonical_request": "PUT\n/bucket/binary\n\nhost:localhost:4566\nx-amz-content-sha256:40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880\nx-amz-date:20150830T123600Z\nx-amz-security-token:temporary-session-token\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-security-token\n40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+    "expected_hash": "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=4eee21354c1d82537608aba48e934d444620a425bd4e5e1179be121356010b6d"
+  },
+  {
+    "name": "query-literal-plus-space-and-empty-duplicates",
+    "service": "sts",
+    "method": "GET",
+    "uri": "https://sts.us-east-1.amazonaws.com/?value=a+b&value=a%20b&value=a%2Bb&empty&empty=",
+    "path": "/",
+    "query": "empty=&empty=&value=a%20b&value=a%20b&value=a%2Bb",
+    "headers": [],
+    "body_hex": "",
+    "token": null,
+    "canonical_request": "GET\n/\nempty=&empty=&value=a%20b&value=a%20b&value=a%2Bb\nhost:sts.us-east-1.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20150830T123600Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=4f820efc5f274c5fdc3b479ab7a97364129a886a83d9a96b1b9c53649d1e8d1e"
+  },
+  {
+    "name": "query-percent-encoded-space-and-plus",
+    "service": "sts",
+    "method": "GET",
+    "uri": "https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&value=a%20b&value=a%2Bb",
+    "path": "/",
+    "query": "Action=GetCallerIdentity&value=a%20b&value=a%2Bb",
+    "headers": [],
+    "body_hex": "",
+    "token": null,
+    "canonical_request": "GET\n/\nAction=GetCallerIdentity&value=a%20b&value=a%2Bb\nhost:sts.us-east-1.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20150830T123600Z\n\nhost;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "expected_authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=3b865e4d9171ebee25a78dd187afd06d21b6b8dcb24be23249c90166c7c1a5a7"
+  }
+]

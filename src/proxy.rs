@@ -8,22 +8,21 @@ use crate::{
 };
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
-    HeaderName, Request, Response, StatusCode, Uri,
+    HeaderMap, HeaderName, Request, Response, StatusCode, Uri,
     request::Parts,
     uri::{Authority, PathAndQuery, Scheme},
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
-    server::conn::http1,
     service::Service,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     select,
-    task::{self, JoinHandle},
+    task::{self, JoinHandle, JoinSet},
     time,
 };
 use tokio_rustls::{
@@ -47,7 +46,8 @@ pub struct ProxyHandler {
 
 impl ProxyHandler {
     pub fn new(config: &Config, credentials_provider: CachedCredentialsProvider) -> anyhow::Result<Self> {
-        let signer = ProxySigner::new(config, credentials_provider);
+        Config::parse_forward_to(&config.forward_to.to_string()).map_err(anyhow::Error::msg)?;
+        let signer = ProxySigner::new(config, credentials_provider)?;
         let forward_to = config.forward_to.clone();
         let client = create_https_client(config)?;
 
@@ -61,7 +61,7 @@ impl ProxyHandler {
         })
     }
 
-    async fn handle(self, parts: Parts, body: Bytes) -> anyhow::Result<Response<Full<Bytes>>> {
+    async fn handle(self, mut parts: Parts, body: Bytes) -> anyhow::Result<Response<Full<Bytes>>> {
         let original_path_and_query = parts
             .uri
             .path_and_query()
@@ -76,20 +76,27 @@ impl ProxyHandler {
             .build()?;
         debug!(?uri);
 
+        // Authentication belongs to this proxy. Never reuse a caller's signing material.
+        for name in [
+            "host",
+            "authorization",
+            "x-amz-date",
+            "x-amz-security-token",
+            "x-amz-content-sha256",
+        ] {
+            parts.headers.remove(name);
+        }
         let headers = parts
             .headers
             .iter()
-            .filter(|(n, _v)| *n != http::header::HOST)
-            .collect::<Vec<_>>();
-        debug!(?headers);
+            .map(|(name, value)| Ok((name.as_str(), std::str::from_utf8(value.as_bytes())?)))
+            .collect::<Result<Vec<_>, std::str::Utf8Error>>()?;
 
         let method = parts.method;
         let signable_request = SignableRequest::new(
             method.as_str(),
             uri.to_string(),
-            headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap())),
+            headers.iter().copied(),
             SignableBody::Bytes(&body),
         )?;
         debug!(?signable_request);
@@ -106,20 +113,11 @@ impl ProxyHandler {
         signing_instructions.apply_to_request_http1x(&mut signed_request);
         debug!(?signed_request);
 
-        match time::timeout(self.request_timeout, async {
-            let response = self.client.request(signed_request).await?;
-            let (parts, body) = response.into_parts();
-            let bytes = body.collect().await?.to_bytes();
-            Ok::<_, anyhow::Error>(Response::from_parts(parts, Full::new(bytes)))
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                warn!("Upstream request timed out");
-                error_response(StatusCode::GATEWAY_TIMEOUT)
-            }
-        }
+        let response = self.client.request(signed_request).await?;
+        let (mut parts, body) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        let bytes = body.collect().await?.to_bytes();
+        Ok(Response::from_parts(parts, Full::new(bytes)))
     }
 }
 
@@ -137,7 +135,7 @@ impl Service<Request<Incoming>> for ProxyHandler {
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         let handler = self.clone();
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
         let request_id_header = handler.request_id_header.clone();
         let request_id = request_id::from_headers(&parts.headers, &request_id_header);
         let span = debug_span!("request", request_id = %request_id);
@@ -145,17 +143,41 @@ impl Service<Request<Incoming>> for ProxyHandler {
         Box::pin(
             async move {
                 let response = async {
+                    strip_hop_by_hop(&mut parts.headers);
+                    parts
+                        .headers
+                        .insert(request_id_header.clone(), http::HeaderValue::from_str(&request_id)?);
+                    if parts
+                        .headers
+                        .values()
+                        .any(|value| std::str::from_utf8(value.as_bytes()).is_err())
+                    {
+                        return error_response(StatusCode::BAD_REQUEST);
+                    }
+                    if parts.headers.get("content-encoding").is_some_and(|value| {
+                        value
+                            .as_bytes()
+                            .split(|b| *b == b',')
+                            .any(|v| v.trim_ascii().eq_ignore_ascii_case(b"aws-chunked"))
+                    }) {
+                        return error_response(StatusCode::BAD_REQUEST);
+                    }
                     let body = match time::timeout(handler.request_timeout, body.collect()).await {
-                        Ok(result) => result?.to_bytes(),
+                        Ok(Ok(result)) => result.to_bytes(),
+                        Ok(Err(err)) => {
+                            warn!(error = ?err, "Invalid request body");
+                            return error_response(StatusCode::BAD_REQUEST);
+                        }
                         Err(_) => {
                             warn!("Timed out reading request body");
                             return error_response(StatusCode::REQUEST_TIMEOUT);
                         }
                     };
 
-                    match handler.handle(parts, body).await {
-                        Ok(response) => Ok(response),
-                        Err(err) => {
+                    match time::timeout(handler.request_timeout, handler.handle(parts, body)).await {
+                        Ok(Ok(response)) => Ok(response),
+                        Err(_) => error_response(StatusCode::GATEWAY_TIMEOUT),
+                        Ok(Err(err)) => {
                             error!(error = ?err, "Failed to handle request");
                             error_response(StatusCode::INTERNAL_SERVER_ERROR)
                         }
@@ -173,411 +195,104 @@ impl Service<Request<Incoming>> for ProxyHandler {
     }
 }
 
+/// Removes connection-specific fields before signing or forwarding a message.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let nominated = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect::<Vec<_>>();
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
 pub async fn listener(
     cfg: &Config,
     credentials_provider: CachedCredentialsProvider,
+    rx: ShutdownReceiver,
+) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
+    let socket = TcpListener::bind(cfg.listen_on).await?;
+    listener_with_tcp(cfg, credentials_provider, rx, socket).await
+}
+
+/// Starts a listener using an already-bound socket, including an OS-assigned port.
+pub async fn listener_with_tcp(
+    cfg: &Config,
+    credentials_provider: CachedCredentialsProvider,
     mut rx: ShutdownReceiver,
+    tcp_listener: TcpListener,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let req_handler = Arc::new(ProxyHandler::new(cfg, credentials_provider)?);
-    let tcp_listener = TcpListener::bind(cfg.listen_on).await?;
-    let tls_acceptor = if let (Some(cert), Some(key)) = (cfg.cert.clone(), cfg.key.clone()) {
+    let tls_acceptor = if let (Some(cert), Some(key)) = (&cfg.cert, &cfg.key) {
         let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key)?;
         let tls_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
-        let acceptor = TlsAcceptor::from(Arc::new(tls_config));
-        Some(acceptor)
+        Some(TlsAcceptor::from(Arc::new(tls_config)))
+    } else if cfg.cert.is_some() || cfg.key.is_some() {
+        anyhow::bail!("both certificate and private key are required");
     } else {
         None
     };
+    let handshake_timeout = Duration::from_secs(cfg.connect_timeout);
+    let local_addr = tcp_listener.local_addr()?;
 
-    let task = task::spawn(async move {
-        let cloned_rx = rx.clone();
-        info!("Proxy listener started");
-
+    Ok(task::spawn(async move {
+        let mut connections = JoinSet::new();
+        info!(listen_on = %local_addr, "Proxy listener started");
         loop {
             select! {
+                biased;
+                _ = rx.changed() => break,
                 accepted = tcp_listener.accept() => {
-                    let (stream, addr) = accepted?;
-                    debug!(from=%addr, "accepted connection");
-
+                    let (stream, _) = accepted?;
                     let handler = req_handler.clone();
-                    let rx = cloned_rx.clone();
-
-                    if let Some(tls_acceptor) = tls_acceptor.clone() {
-                        let stream = tls_acceptor.accept(stream).await;
-                        let stream = match stream {
-                            Ok(stream) => stream,
-                            Err(err) => {
-                                warn!(error = ?err, "Error accepting TLS connection");
-                                continue;
+                    let mut rx = rx.clone();
+                    let tls_acceptor = tls_acceptor.clone();
+                    connections.spawn(async move {
+                        if let Some(acceptor) = tls_acceptor {
+                            let result = select! {
+                                biased;
+                                _ = rx.changed() => return,
+                                result = time::timeout(handshake_timeout, acceptor.accept(stream)) => result,
+                            };
+                            match result {
+                                Ok(Ok(stream)) => crate::signals::serve_connection(TokioIo::new(stream), handler, rx).await,
+                                result => warn!(error = ?result, "TLS handshake failed or timed out"),
                             }
-                        };
-
-                        let io = TokioIo::new(stream);
-                        task::spawn(async move {
-                            let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            if let Err(err) = http1::Builder::new()
-                                .timer(TokioTimer::new())
-                                .serve_connection(io, handler)
-                                .await
-                            {
-                                error!(error = ?err, "Error serving connection");
-                            }
-                        });
-                    } else {
-                        let io = TokioIo::new(stream);
-                        task::spawn(async move {
-                            let _shutdown_guard = rx.has_changed(); // Guard to wait on request completion after shutdown signal
-                            if let Err(err) = http1::Builder::new()
-                                .timer(TokioTimer::new())
-                                .serve_connection(io, handler)
-                                .await
-                            {
-                                error!(error = ?err, "Error serving connection");
-                            }
-                        });
-                    }
+                        } else {
+                            crate::signals::serve_connection(TokioIo::new(stream), handler, rx).await;
+                        }
+                    });
                 }
-                _ = rx.changed() => {
-                    debug!("shutdown signal received");
-                    drop(tcp_listener);
-                    break;
+                Some(result) = connections.join_next() => {
+                    if let Err(err) = result { error!(error = ?err, "Connection task failed"); }
                 }
             }
         }
-
+        drop(tcp_listener);
+        while let Some(result) = connections.join_next().await {
+            if let Err(err) = result {
+                error!(error = ?err, "Connection task failed during shutdown");
+            }
+        }
         Ok(())
-    });
-
-    Ok(task)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        config::{Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT},
-        credentials::CachedCredentialsProvider,
-        tests::LocalStack,
-    };
-    use aws_config::{BehaviorVersion, SdkConfig};
-    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-    use aws_sdk_s3::primitives::{ByteStream, SdkBody};
-    use http::Method;
-    use rustls::crypto::CryptoProvider;
-    use std::{
-        io::{Read, Write},
-        net::{Shutdown, SocketAddr},
-    };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
-        sync::{OnceCell, watch},
-    };
-    use uuid::Uuid;
-
-    async fn init() {
-        static INITED: OnceCell<()> = OnceCell::const_new();
-
-        INITED
-            .get_or_init(async || {
-                tracing_subscriber::fmt::init();
-                let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
-            })
-            .await;
-    }
-
-    async fn init_localstack() -> anyhow::Result<SdkConfig> {
-        static INITED: OnceCell<LocalStack> = OnceCell::const_new();
-
-        let stack = INITED
-            .get_or_init(async || LocalStack::new("test", &["sts", "s3", "es"]).await.unwrap())
-            .await;
-
-        Ok(stack.get_aws_config().await)
-    }
-
-    fn get_raw_test_config(forward_to: impl Into<String>, service: Option<String>, region: Option<String>) -> Config {
-        Config {
-            forward_to: forward_to.into().parse().unwrap(),
-            service,
-            region,
-            assume_role: None,
-            listen_on: "127.0.0.1:8080".parse().unwrap(),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            signature_lifetime: None,
-            no_verify_ssl: false,
-            ca: None,
-            cert: None,
-            key: None,
-            utility_port: 9090,
-            request_id_header: crate::request_id::parse_header_name(crate::request_id::REQUEST_ID_HEADER).unwrap(),
-        }
-    }
-
-    fn free_addr() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    }
-
-    fn start_slow_upstream(delay: Duration) -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0; 1024];
-                let _ = stream.read(&mut buf);
-                std::thread::sleep(delay);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        });
-        addr
-    }
-
-    fn start_echo_upstream() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let mut buf = [0; 1024];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        });
-        addr
-    }
-
-    async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
-        let credentials = Credentials::new("test", "test", None, None, "test");
-        let provider = SharedCredentialsProvider::new(credentials);
-        let aws_config = aws_config::defaults(BehaviorVersion::latest())
-            .credentials_provider(provider.clone())
-            .load()
-            .await;
-        let cached_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = listener(config, cached_provider, shutdown_rx).await.unwrap();
-        (shutdown_tx, handle)
-    }
-
-    async fn read_response(stream: &mut TcpStream) -> String {
-        let mut response = Vec::new();
-        time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        String::from_utf8_lossy(&response).into_owned()
-    }
-
-    fn header_value(response: &str, name: &str) -> Option<String> {
-        response.lines().find_map(|line| {
-            let (header, value) = line.split_once(':')?;
-            header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
-        })
-    }
-
-    pub async fn get_test_local_config(
-        service: Option<String>,
-        region: Option<String>,
-    ) -> anyhow::Result<(Config, SdkConfig)> {
-        let aws_config = init_localstack().await?;
-        let forward_to = aws_config.endpoint_url().unwrap().to_string();
-        let config = get_raw_test_config(forward_to, service, region);
-        let config = config.apply_aws_config(&aws_config).await?;
-
-        Ok((config, aws_config))
-    }
-
-    async fn setup_test_s3(
-        config: &SdkConfig,
-        bucket_name: &str,
-        key: &str,
-        body: ByteStream,
-    ) -> anyhow::Result<aws_sdk_s3::Client> {
-        let s3_client_config: aws_sdk_s3::Config = aws_sdk_s3::Config::from(config)
-            .to_builder()
-            .force_path_style(true)
-            .build();
-        let client = aws_sdk_s3::Client::from_conf(s3_client_config);
-
-        client.create_bucket().bucket(bucket_name).send().await?;
-        client
-            .put_object()
-            .bucket(bucket_name)
-            .key(key)
-            .body(body)
-            .send()
-            .await?;
-
-        Ok(client)
-    }
-
-    #[tokio::test]
-    async fn test_upstream_timeout_returns_504() {
-        init().await;
-
-        let upstream_addr = start_slow_upstream(Duration::from_secs(3));
-        let mut config = get_raw_test_config(
-            format!("http://{upstream_addr}"),
-            Some("s3".to_string()),
-            Some("us-east-1".to_string()),
-        );
-        config.listen_on = free_addr();
-        config.request_timeout = 1;
-        config.connect_timeout = 1;
-
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
-
-        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-
-        let response = read_response(&mut stream).await;
-        assert!(response.starts_with("HTTP/1.1 504 Gateway Timeout"), "{response}");
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_incomplete_body_returns_408() {
-        init().await;
-
-        let upstream_addr = start_slow_upstream(Duration::from_secs(3));
-        let mut config = get_raw_test_config(
-            format!("http://{upstream_addr}"),
-            Some("s3".to_string()),
-            Some("us-east-1".to_string()),
-        );
-        config.listen_on = free_addr();
-        config.request_timeout = 1;
-
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
-
-        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
-        stream
-            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial")
-            .await
-            .unwrap();
-
-        let response = read_response(&mut stream).await;
-        assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_request_id_is_echoed_in_response() {
-        init().await;
-
-        let upstream_addr = start_echo_upstream();
-        let mut config = get_raw_test_config(
-            format!("http://{upstream_addr}"),
-            Some("s3".to_string()),
-            Some("us-east-1".to_string()),
-        );
-        config.listen_on = free_addr();
-
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
-
-        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
-        stream
-            .write_all(
-                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: client-request-123\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let response = read_response(&mut stream).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert_eq!(
-            header_value(&response, "x-request-id").as_deref(),
-            Some("client-request-123")
-        );
-
-        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let response = read_response(&mut stream).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        let generated_id = header_value(&response, "x-request-id").expect("request ID header is missing");
-        assert!(Uuid::parse_str(&generated_id).is_ok(), "{generated_id}");
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_custom_request_id_header_is_echoed_in_response() {
-        init().await;
-
-        let upstream_addr = start_echo_upstream();
-        let mut config = get_raw_test_config(
-            format!("http://{upstream_addr}"),
-            Some("s3".to_string()),
-            Some("us-east-1".to_string()),
-        );
-        config.listen_on = free_addr();
-        config.request_id_header = request_id::parse_header_name("X-Correlation-Id").unwrap();
-
-        let (_shutdown_tx, handle) = start_proxy(&config).await;
-
-        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
-        stream
-            .write_all(
-                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Correlation-Id: custom-id-456\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let response = read_response(&mut stream).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert_eq!(
-            header_value(&response, "x-correlation-id").as_deref(),
-            Some("custom-id-456")
-        );
-
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_s3_get_local() {
-        const BUCKET_NAME: &str = "test-bucket";
-        const FILE_NAME: &str = "some-file-name";
-
-        init().await;
-
-        let (config, aws_config) = get_test_local_config(Some("s3".to_string()), None).await.unwrap();
-        let provider = config.get_credentials_provider(&aws_config).await;
-        let credentials_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
-
-        let endpoint = aws_config.endpoint_url().unwrap();
-        let body = ByteStream::new(SdkBody::from("test-body"));
-        let _s3_client = setup_test_s3(&aws_config, BUCKET_NAME, FILE_NAME, body).await.unwrap();
-
-        let (parts, body) = http::Request::builder()
-            .uri(format!("{endpoint}/{BUCKET_NAME}/{FILE_NAME}"))
-            .method(Method::GET)
-            .body(Bytes::default())
-            .unwrap()
-            .into_parts();
-
-        let proxy = ProxyHandler::new(&config, credentials_provider).unwrap();
-        let resp = proxy.handle(parts, body).await.unwrap();
-        assert_eq!(resp.status(), 200);
-
-        let (parts, body) = resp.into_parts();
-        assert_eq!(parts.status, 200);
-
-        let bytes = body.collect().await.unwrap().to_bytes();
-        assert!(!bytes.is_empty());
-
-        assert_eq!(bytes, "test-body");
-    }
+    }))
 }

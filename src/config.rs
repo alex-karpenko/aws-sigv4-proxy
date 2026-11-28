@@ -25,7 +25,7 @@ const MIN_IDENTITY_CACHE_DEFAULT_EXPIRATION: Duration = Duration::from_secs(15 *
 #[command(author, version, about, long_about = None)]
 pub struct Config {
     /// URL of the AWS service to forward requests to
-    #[arg(long, short = 'f')]
+    #[arg(long, short = 'f', value_parser = Self::parse_forward_to)]
     pub forward_to: Uri,
 
     /// AWS signing service name (default is detected from the URL)
@@ -45,7 +45,7 @@ pub struct Config {
     pub listen_on: SocketAddr,
 
     /// Port to respond on health checks and metrics requests
-    #[arg(long, short = 'u', default_value_t = DEFAULT_UTILITY_PORT, value_parser = clap::value_parser!(u16).range(1..=65535))]
+    #[arg(long, short = 'u', default_value_t = DEFAULT_UTILITY_PORT, value_parser = clap::value_parser!(u16))]
     pub utility_port: u16,
 
     /// Header to read and echo the request ID from
@@ -60,7 +60,7 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub request_timeout: u64,
 
-    /// Signature expiration timeout in seconds
+    /// Credential refresh look-ahead in seconds (legacy name; does not expire header signatures)
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub signature_lifetime: Option<u64>,
 
@@ -110,24 +110,28 @@ impl Config {
             .min(MAX_IDENTITY_CACHE_BUFFER_TIME)
     }
 
-    pub async fn get_credentials_provider(&self, aws_config: &SdkConfig) -> SharedCredentialsProvider {
+    pub async fn get_credentials_provider(&self, aws_config: &SdkConfig) -> anyhow::Result<SharedCredentialsProvider> {
         if let Some(role_arn) = self.assume_role.as_ref() {
             let provider = aws_config::sts::AssumeRoleProvider::builder(role_arn)
                 .session_name(format!("{}-v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
                 .configure(aws_config)
                 .build()
                 .await;
-            SharedCredentialsProvider::new(provider)
+            Ok(SharedCredentialsProvider::new(provider))
         } else {
             aws_config
                 .credentials_provider()
-                .expect("AWS credentials provider is not configured")
-                .clone()
+                .ok_or_else(|| Error::msg("AWS credentials provider is not configured"))
         }
     }
 
     pub async fn apply_aws_config(self, aws_config: &SdkConfig) -> anyhow::Result<Self> {
-        let region = self.region.clone().unwrap_or(aws_config.region().unwrap().to_string()); // TODO: Handle AWS config error
+        let region = self
+            .region
+            .clone()
+            .or_else(|| aws_config.region().map(ToString::to_string))
+            .filter(|region| !region.is_empty())
+            .ok_or_else(|| Error::msg("AWS region is not configured; set --region or AWS_REGION"))?;
         Ok(Self {
             service: Some(self.get_service(&region)?),
             region: Some(region),
@@ -135,9 +139,13 @@ impl Config {
         })
     }
 
-    fn get_service(&self, region: &String) -> anyhow::Result<String> {
+    fn get_service(&self, region: &str) -> anyhow::Result<String> {
         if let Some(service) = &self.service {
-            Ok(service.clone())
+            if service.is_empty() {
+                Err(Error::msg("AWS signing service must not be empty"))
+            } else {
+                Ok(service.clone())
+            }
         } else if let Some(service) = self.resolve_service_from_url(region) {
             Ok(service)
         } else {
@@ -145,26 +153,61 @@ impl Config {
         }
     }
 
-    fn resolve_service_from_url(&self, region: &String) -> Option<String> {
+    fn resolve_service_from_url(&self, region: &str) -> Option<String> {
         let host = self.forward_to.host()?;
-
-        // parse aws endpoint
-        // service-code.region-code.amazonaws.com
-        let parts = host.split('.').collect::<Vec<&str>>();
-        if parts.len() >= 4 && parts[parts.len() - 1] == "com" && parts[parts.len() - 2] == "amazonaws" {
-            if parts[parts.len() - 3] == region {
-                Some(parts[parts.len() - 4].to_string())
-            } else if parts[parts.len() - 4] == region {
-                Some(parts[parts.len() - 3].to_string())
+        let prefix = host
+            .strip_suffix(".amazonaws.com")
+            .or_else(|| host.strip_suffix(".amazonaws.com.cn"))
+            .or_else(|| host.strip_suffix(".api.aws"))?;
+        let parts = prefix.split('.').collect::<Vec<_>>();
+        // Global endpoints need an explicit signing region, but use the same service name.
+        let service = if parts.len() == 1 && ["s3", "sts", "iam"].contains(&parts[0]) {
+            parts[0]
+        } else if parts.last() == Some(&region) {
+            let index = parts.len().checked_sub(2)?;
+            if parts[index] == "dualstack" {
+                *parts.get(index.checked_sub(1)?)?
             } else {
-                None
+                parts[index]
             }
+        } else if parts.len() >= 2 && parts[parts.len() - 2] == region {
+            parts[parts.len() - 1]
         } else {
-            None
+            return None;
+        };
+        let service = service
+            .strip_suffix("-fips")
+            .or_else(|| service.strip_prefix("fips-"))
+            .unwrap_or(service);
+        Some(
+            match service {
+                "email" => "ses",
+                _ => service,
+            }
+            .to_owned(),
+        )
+    }
+
+    pub fn parse_forward_to(value: &str) -> Result<Uri, String> {
+        let uri: Uri = value.parse().map_err(|err: http::uri::InvalidUri| err.to_string())?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.authority().is_none()
+            || uri.host().is_none_or(str::is_empty)
+        {
+            return Err("forward-to must be an absolute http:// or https:// URL".into());
         }
+        if uri.authority().is_some_and(|a| a.as_str().contains('@')) || uri.path() != "/" || uri.query().is_some() {
+            return Err(
+                "forward-to must contain only a scheme and authority; request paths come from the caller".into(),
+            );
+        }
+        Ok(uri)
     }
 
     fn parse_listen_on(s: &str) -> Result<SocketAddr, String> {
+        if let Ok(addr) = s.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
         let splitted = s.split(':').collect::<Vec<&str>>();
         if splitted.len() != 2 {
             return Err("invalid listen address".to_string());
@@ -175,10 +218,6 @@ impl Config {
             splitted[0].parse().map_err(|_| String::from("invalid IP address"))?
         };
         let port: u16 = splitted[1].parse().map_err(|_| String::from("invalid port"))?;
-
-        if port == 0 {
-            return Err("invalid port".to_string());
-        }
 
         Ok(SocketAddr::new(ip, port))
     }
@@ -205,7 +244,7 @@ mod tests {
         );
         assert_eq!(
             Config::parse_listen_on("127.0.0.1:0"),
-            Err(String::from("invalid port"))
+            Ok("127.0.0.1:0".parse().unwrap())
         );
         assert_eq!(Config::parse_listen_on("127.0.0.1:"), Err(String::from("invalid port")));
         assert_eq!(
@@ -297,5 +336,128 @@ mod tests {
         } else {
             assert!(service.is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use rstest::rstest;
+
+    fn config(args: &[&str]) -> Result<Config, clap::Error> {
+        Config::try_parse_from(
+            ["test", "--forward-to", "https://s3.us-east-1.amazonaws.com"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    }
+
+    #[rstest]
+    #[case("--connect-timeout")]
+    #[case("--request-timeout")]
+    #[case("--signature-lifetime")]
+    fn timeout_boundaries(#[case] option: &str) {
+        for value in ["0", "3601", "-1", "oops"] {
+            assert!(config(&[option, value]).is_err());
+        }
+        for value in ["1", "3600"] {
+            assert!(config(&[option, value]).is_ok());
+        }
+    }
+
+    #[test]
+    fn certificate_and_key_are_required_together() {
+        assert!(config(&["--cert", "cert.pem"]).is_err());
+        assert!(config(&["--key", "key.pem"]).is_err());
+        assert!(config(&["--cert", "cert.pem", "--key", "key.pem"]).is_ok());
+        assert!(config(&["--request-id-header", "bad header"]).is_err());
+        assert!(config(&["--service", ""]).unwrap().get_service("us-east-1").is_err());
+    }
+
+    #[test]
+    fn forwarding_url_must_be_an_absolute_http_origin() {
+        for url in [
+            "localhost",
+            "/path",
+            "ftp://localhost",
+            "https://user:pass@localhost",
+            "http://localhost/prefix",
+            "http://localhost/?query=1",
+        ] {
+            assert!(Config::parse_forward_to(url).is_err(), "{url}");
+            assert!(Config::try_parse_from(["test", "--forward-to", url]).is_err(), "{url}");
+        }
+        for url in [
+            "http://localhost:4566",
+            "https://s3.us-east-1.amazonaws.com/",
+            "http://[::1]:8080",
+        ] {
+            assert!(Config::parse_forward_to(url).is_ok(), "{url}");
+        }
+        assert_eq!(
+            Config::parse_listen_on("[::1]:8080").unwrap(),
+            "[::1]:8080".parse().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_region_does_not_require_sdk_region() {
+        let cfg = config(&["--region", "eu-west-1", "--service", "s3"]).unwrap();
+        let applied = cfg.apply_aws_config(&SdkConfig::builder().build()).await.unwrap();
+        assert_eq!(applied.region.as_deref(), Some("eu-west-1"));
+        assert!(
+            config(&[])
+                .unwrap()
+                .apply_aws_config(&SdkConfig::builder().build())
+                .await
+                .is_err()
+        );
+        let sdk = SdkConfig::builder().region(Region::new("us-east-1")).build();
+        assert_eq!(
+            config(&[])
+                .unwrap()
+                .apply_aws_config(&sdk)
+                .await
+                .unwrap()
+                .region
+                .as_deref(),
+            Some("us-east-1")
+        );
+    }
+
+    #[rstest]
+    #[case("https://bucket.s3.us-east-1.amazonaws.com", "us-east-1", Some("s3"))]
+    #[case("https://bucket.s3.dualstack.us-east-1.amazonaws.com", "us-east-1", Some("s3"))]
+    #[case("https://s3-fips.us-east-1.amazonaws.com", "us-east-1", Some("s3"))]
+    #[case("https://fips-dynamodb.us-east-1.amazonaws.com", "us-east-1", Some("dynamodb"))]
+    #[case("https://dynamodb.cn-north-1.amazonaws.com.cn", "cn-north-1", Some("dynamodb"))]
+    #[case("https://sqs.us-east-1.api.aws", "us-east-1", Some("sqs"))]
+    #[case("https://s3.amazonaws.com", "us-east-1", Some("s3"))]
+    #[case("https://sts.amazonaws.com", "us-east-1", Some("sts"))]
+    #[case("https://iam.amazonaws.com", "us-east-1", Some("iam"))]
+    #[case("https://email.us-east-1.amazonaws.com", "us-east-1", Some("ses"))]
+    #[case("https://search-domain.us-east-1.es.amazonaws.com", "us-east-1", Some("es"))]
+    #[case("https://vpc-domain-id.us-east-1.es.amazonaws.com", "us-east-1", Some("es"))]
+    #[case("https://s3.us-east-1.amazonaws.com.example.org", "us-east-1", None)]
+    #[case("https://s3.us-west-2.amazonaws.com", "us-east-1", None)]
+    fn endpoint_variants(#[case] url: &str, #[case] region: &str, #[case] expected: Option<&str>) {
+        let mut cfg = config(&[]).unwrap();
+        cfg.forward_to = url.parse().unwrap();
+        assert_eq!(cfg.resolve_service_from_url(region).as_deref(), expected);
+    }
+}
+
+#[cfg(test)]
+mod provider_validation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_credentials_provider_returns_an_error() {
+        let config = Config::parse_from(["test", "--forward-to", "https://localhost"]);
+        let error = config
+            .get_credentials_provider(&SdkConfig::builder().build())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("credentials provider"));
     }
 }
