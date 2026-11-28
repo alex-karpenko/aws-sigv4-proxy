@@ -7,7 +7,10 @@ no-default-features = false
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-ignore = []
+ignore = [
+    # TODO: remove when testcontainers fixes it
+    { id = "RUSTSEC-2026-0440", reason = "temporary exception: astral-tokio-tar is unmaintained in the testcontainers dev dependency tree" },
+]
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0", "CDLA-Permissive-2.0", "Zlib"]
