@@ -3,8 +3,15 @@ mod common;
 use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider};
 use common::*;
 use http::StatusCode;
-use std::time::Duration;
-use tokio::task::JoinSet;
+use std::time::{Duration, SystemTime};
+use tokio::{sync::mpsc, task::JoinSet};
+
+async fn recv_captured(requests: &mut mpsc::Receiver<CapturedRequest>) -> CapturedRequest {
+    tokio::time::timeout(Duration::from_secs(3), requests.recv())
+        .await
+        .expect("timed out waiting for the proxy to forward an upstream request")
+        .expect("capture server stopped before the upstream request arrived")
+}
 
 #[tokio::test]
 async fn client_authorization_is_replaced_with_a_fresh_signature() {
@@ -17,9 +24,9 @@ async fn client_authorization_is_replaced_with_a_fresh_signature() {
         "GET /bucket/key?x=1 HTTP/1.1\r\nHost: client.example\r\nAuthorization: Bearer client-token\r\nX-Amz-Date: 20000101T000000Z\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let captured = requests.recv().await.unwrap();
-
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
     let authorization = captured.parts.headers.get("authorization").unwrap().to_str().unwrap();
     assert!(authorization.starts_with("AWS4-HMAC-SHA256 "), "{authorization}");
     assert!(!authorization.contains("Bearer"), "{authorization}");
@@ -30,6 +37,65 @@ async fn client_authorization_is_replaced_with_a_fresh_signature() {
         captured.parts.headers.get("host").unwrap().to_str().unwrap(),
         upstream.to_string()
     );
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn caller_session_token_is_dropped_for_long_lived_proxy_credentials() {
+    let provider = SharedCredentialsProvider::new(Credentials::new("proxy-key", "proxy-secret", None, None, "test"));
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "GET /bucket/key HTTP/1.1\r\nHost: client.example\r\nX-Amz-Security-Token: caller-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
+    assert!(
+        !captured.parts.headers.contains_key("x-amz-security-token"),
+        "caller's session token was forwarded upstream"
+    );
+    let authorization = captured.parts.headers.get("authorization").unwrap().to_str().unwrap();
+    assert!(authorization.contains("Credential=proxy-key/"), "{authorization}");
+    assert!(!authorization.contains("x-amz-security-token"), "{authorization}");
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn proxy_session_token_replaces_callers_token() {
+    let provider = SharedCredentialsProvider::new(Credentials::new(
+        "proxy-key",
+        "proxy-secret",
+        Some("proxy-token".to_owned()),
+        Some(SystemTime::now() + Duration::from_secs(3600)),
+        "test",
+    ));
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy_with_provider(&config, provider).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "GET /bucket/key HTTP/1.1\r\nHost: client.example\r\nX-Amz-Security-Token: caller-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
+    assert_eq!(
+        captured.parts.headers.get("x-amz-security-token").unwrap(),
+        "proxy-token"
+    );
+    let authorization = captured.parts.headers.get("authorization").unwrap().to_str().unwrap();
+    assert!(authorization.contains("Credential=proxy-key/"), "{authorization}");
 
     handle.abort();
     upstream_handle.abort();
@@ -50,7 +116,7 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.ends_with("valid"), "{response}");
 
-    let captured = requests.recv().await.unwrap();
+    let captured = recv_captured(&mut requests).await;
     let authorization = captured
         .parts
         .headers
@@ -97,14 +163,14 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
         negative_control.starts_with("HTTP/1.1 403 Forbidden"),
         "{negative_control}"
     );
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     let wrong_host_response = direct.request(&wrong_host).await;
     assert!(
         wrong_host_response.starts_with("HTTP/1.1 403 Forbidden"),
         "{wrong_host_response}"
     );
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     // Change only the payload checksum header; the verifier must reject the
     // mismatch even though Authorization, host, path, query and body are intact.
@@ -113,7 +179,7 @@ async fn proxy_signature_validates_over_the_forwarded_request() {
         wrong_checksum_response.starts_with("HTTP/1.1 403 Forbidden"),
         "{wrong_checksum_response}"
     );
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     handle.abort();
     upstream_handle.abort();
@@ -132,7 +198,7 @@ async fn proxy_signature_validates_s3_uri_rules_for_encoded_keys() {
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.ends_with("valid"), "{response}");
 
-    let captured = requests.recv().await.unwrap();
+    let captured = recv_captured(&mut requests).await;
     assert_eq!(
         captured.parts.uri.path_and_query().unwrap().as_str(),
         "/bucket/a%20b//c"
@@ -173,7 +239,7 @@ async fn proxy_signature_validates_s3_uri_rules_for_encoded_keys() {
         negative_control.starts_with("HTTP/1.1 403 Forbidden"),
         "{negative_control}"
     );
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     handle.abort();
     upstream_handle.abort();
@@ -190,9 +256,9 @@ async fn hop_by_hop_headers_are_not_forwarded_upstream() {
         "GET / HTTP/1.1\r\nHost: client.example\r\nConnection: x-internal\r\nX-Internal: should-be-stripped\r\nProxy-Authorization: secret\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let captured = requests.recv().await.unwrap();
-
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
     for name in ["connection", "x-internal", "proxy-authorization", "keep-alive", "te"] {
         assert!(
             !captured.parts.headers.contains_key(name),
@@ -230,7 +296,7 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
         assert!(header_value(&first, name).is_none(), "{name} was forwarded to client");
     }
     assert_eq!(header_values(&first, "x-multi"), ["one", "two"]);
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     // The client connection must remain usable even though the upstream
     // response asked for `Connection: close`.
@@ -238,7 +304,7 @@ async fn upstream_hop_by_hop_headers_are_not_forwarded_to_client() {
         .request("GET /second HTTP/1.1\r\nHost: client.example\r\n\r\n")
         .await;
     assert!(second.starts_with("HTTP/1.1 200"), "{second}");
-    let _ = requests.recv().await.unwrap();
+    let _ = recv_captured(&mut requests).await;
 
     handle.abort();
     upstream_handle.abort();
@@ -256,9 +322,9 @@ async fn request_id_header_is_forwarded_upstream_and_echoed_back() {
         "GET / HTTP/1.1\r\nHost: client.example\r\nX-Correlation-Id: correlation-42\r\nConnection: close\r\n\r\n",
     )
     .await;
-    let captured = requests.recv().await.unwrap();
-
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
     assert_eq!(
         captured.parts.headers.get("x-correlation-id").unwrap(),
         "correlation-42"
@@ -283,9 +349,9 @@ async fn query_string_and_body_are_preserved() {
         "POST /bucket/key?versionId=7&uploads HTTP/1.1\r\nHost: client.example\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
     )
     .await;
-    let captured = requests.recv().await.unwrap();
-
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
     assert_eq!(captured.parts.method.as_str(), "POST");
     assert_eq!(
         captured.parts.uri.path_and_query().unwrap().as_str(),

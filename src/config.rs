@@ -234,15 +234,15 @@ impl Config {
 /// Maps an endpoint hostname label to the SigV4 signing service name.
 ///
 /// A few AWS endpoints use a service code in DNS that differs from the name
-/// required in the SigV4 credential scope. `--service` still takes precedence
-/// over this mapping.
-fn signing_service_from_endpoint(service: &str) -> &str {
+/// required in the SigV4 credential scope. Endpoint inference and explicit
+/// `--service` values are both canonicalized through this mapping.
+pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
     match service {
-        // S3 Control and S3 Access Point endpoints, including their FIPS
-        // aliases, sign with the S3 service name.
-        "s3-control" | "s3-control-fips" | "s3-accesspoint" | "s3-accesspoint-fips" => "s3",
-        // Bedrock Runtime endpoints sign with the Bedrock service name.
-        "bedrock-runtime" => "bedrock",
+        // S3 Control, S3 Access Point and S3 FIPS DNS aliases sign with the
+        // S3 service name.
+        "s3-control" | "s3-control-fips" | "s3-accesspoint" | "s3-accesspoint-fips" | "s3-fips" => "s3",
+        // Bedrock Runtime endpoints, including FIPS, sign with Bedrock.
+        "bedrock-runtime" | "bedrock-runtime-fips" => "bedrock",
         _ => service,
     }
 }
@@ -359,7 +359,9 @@ mod tests {
         Some("s3")
     )]
     #[case("https://s3-control.us-east-1.amazonaws.com", "us-east-1", None, Some("s3"))]
+    #[case("https://s3-fips.dualstack.us-east-1.amazonaws.com", "us-east-1", None, Some("s3"))]
     #[case("https://bedrock-runtime.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
+    #[case("https://bedrock-runtime-fips.us-east-1.api.aws", "us-east-1", None, Some("bedrock"))]
     #[case(
         "https://bedrock-runtime.us-east-1.amazonaws.com",
         "us-east-1",

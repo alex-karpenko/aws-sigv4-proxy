@@ -24,7 +24,10 @@ pub struct ProxySigner {
 
 impl ProxySigner {
     pub fn new(config: &Config, credentials_provider: CachedCredentialsProvider) -> Self {
-        let service = config.service.as_ref().unwrap().clone();
+        // DNS aliases such as `s3-fips` and `bedrock-runtime-fips` must be
+        // canonicalized before they reach the signer, otherwise the credential
+        // scope is wrong and S3 URI rules are skipped.
+        let service = crate::config::signing_service_from_endpoint(config.service.as_ref().unwrap()).to_owned();
         let region = config.region.as_ref().unwrap().clone();
         let signature_lifetime = Duration::from_secs(config.signature_lifetime.unwrap_or(config.request_timeout));
 
@@ -164,6 +167,37 @@ mod tests {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    async fn authorization_for(service: &str, url: &str) -> String {
+        let signer = signer_with_static_credentials(service, "us-east-1", None).await;
+        let instructions = signer
+            .sign(
+                SignableRequest::new("GET", url, std::iter::empty::<(&str, &str)>(), SignableBody::Bytes(&[])).unwrap(),
+            )
+            .await
+            .unwrap();
+        let headers = instructions
+            .headers()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
+            .collect::<Vec<_>>();
+        header(&headers, "authorization").unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn canonicalizes_endpoint_aliases_before_signing() {
+        let s3_url = "https://s3-fips.us-east-1.amazonaws.com/bucket/a%20b//c";
+        let s3_alias = authorization_for("s3-fips", s3_url).await;
+        assert_eq!(s3_alias, authorization_for("s3", s3_url).await);
+        assert!(s3_alias.contains("/us-east-1/s3/aws4_request"), "{s3_alias}");
+
+        let bedrock_url = "https://bedrock-runtime-fips.us-east-1.api.aws/model";
+        let bedrock_alias = authorization_for("bedrock-runtime-fips", bedrock_url).await;
+        assert_eq!(bedrock_alias, authorization_for("bedrock", bedrock_url).await);
+        assert!(
+            bedrock_alias.contains("/us-east-1/bedrock/aws4_request"),
+            "{bedrock_alias}"
+        );
     }
 
     #[tokio::test]

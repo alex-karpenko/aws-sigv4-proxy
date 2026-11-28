@@ -91,8 +91,12 @@ impl ProxyHandler {
             .headers
             .iter()
             .filter(|(name, _value)| {
+                // The caller's credentials must never leak into the re-signed
+                // request. The signer adds a session token only when the proxy's
+                // own credentials are temporary.
                 name.as_str() != http::header::HOST.as_str()
                     && name.as_str() != http::header::AUTHORIZATION.as_str()
+                    && name.as_str() != "x-amz-security-token"
                     && is_forwardable_header(name, &connection_tokens)
             })
             .collect::<Vec<_>>();
