@@ -238,9 +238,9 @@ impl Config {
 /// over this mapping.
 fn signing_service_from_endpoint(service: &str) -> &str {
     match service {
-        // S3 Control endpoints, including the FIPS dual-stack alias, sign with
-        // the S3 service name.
-        "s3-control" | "s3-control-fips" => "s3",
+        // S3 Control and S3 Access Point endpoints, including their FIPS
+        // aliases, sign with the S3 service name.
+        "s3-control" | "s3-control-fips" | "s3-accesspoint" | "s3-accesspoint-fips" => "s3",
         // Bedrock Runtime endpoints sign with the Bedrock service name.
         "bedrock-runtime" => "bedrock",
         _ => service,
@@ -342,6 +342,18 @@ mod tests {
     )]
     #[case(
         "https://123456789012.s3-control-fips.dualstack.us-east-1.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case(
+        "https://my-ap-123456789012.s3-accesspoint.dualstack.us-east-1.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case(
+        "https://my-ap-123456789012.s3-accesspoint-fips.dualstack.us-east-1.amazonaws.com",
         "us-east-1",
         None,
         Some("s3")

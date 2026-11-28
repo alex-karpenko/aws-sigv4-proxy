@@ -301,18 +301,24 @@ mod tests {
         }));
         let cached = Arc::new(cached_provider(time_source, sleep_impl.into_shared(), provider).await);
 
-        // Signal when every resolution future is actually polled, rather than
-        // relying on scheduler yields to establish overlap.
-        let (polled_tx, mut polled_rx) = mpsc::unbounded_channel::<()>();
+        // Signal once per task only after its resolution future has actually
+        // reached Pending behind the closed gate. Announcing every poll would
+        // allow one task to satisfy several signals before the others arrive.
+        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<()>();
         let mut tasks = JoinSet::new();
         for _ in 0..TASKS {
             let cached = cached.clone();
-            let polled_tx = polled_tx.clone();
+            let pending_tx = pending_tx.clone();
             tasks.spawn(async move {
                 let mut resolution = Box::pin(cached.resolve_identity());
+                let mut pending_signaled = false;
                 std::future::poll_fn(move |cx| {
-                    let _ = polled_tx.send(());
-                    resolution.as_mut().poll(cx)
+                    let poll = resolution.as_mut().poll(cx);
+                    if !pending_signaled && poll.is_pending() {
+                        pending_signaled = true;
+                        let _ = pending_tx.send(());
+                    }
+                    poll
                 })
                 .await
                 .unwrap()
@@ -321,7 +327,7 @@ mod tests {
 
         time::timeout(Duration::from_secs(5), async {
             for _ in 0..TASKS {
-                polled_rx.recv().await.expect("resolution task was dropped");
+                pending_rx.recv().await.expect("resolution task was dropped");
             }
             provider_started_rx.recv().await.expect("provider was never called");
         })
