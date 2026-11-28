@@ -1,5 +1,6 @@
 mod common;
 
+use aws_sigv4_proxy::proxy::MAX_PENDING_TLS_HANDSHAKES;
 use common::*;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
@@ -156,6 +157,53 @@ async fn inbound_tls_with_cert_and_key() {
     assert_eq!(header_value(&response, "x-request-id").as_deref(), Some("tls-request"));
 
     handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn pending_tls_handshakes_are_bounded() {
+    let certs = generate_certificates();
+    let dir = TempDir::new();
+    let cert_path = write_pem(dir.path().join("server.pem"), &certs.server.pem());
+    let key_path = write_pem(dir.path().join("server.key"), &certs.server_key.serialize_pem());
+
+    let (upstream, _requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "upstream-ok").await;
+    let mut config = test_config(format!("http://{upstream}"));
+    config.cert = Some(cert_path);
+    config.key = Some(key_path);
+    let (shutdown, handle) = start_proxy(&config).await;
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_PENDING_TLS_HANDSHAKES {
+        held.push(TcpStream::connect(config.listen_on).await.unwrap());
+    }
+    time::sleep(Duration::from_millis(500)).await;
+
+    let mut excess = TcpStream::connect(config.listen_on).await.unwrap();
+    let mut byte = [0_u8; 1];
+    let read = time::timeout(Duration::from_secs(2), excess.read(&mut byte))
+        .await
+        .expect("excess TLS handshake was not rejected")
+        .unwrap();
+    assert_eq!(read, 0, "excess TLS handshake should be closed immediately");
+
+    // Releasing one held handshake should free a slot for another client.
+    drop(held.remove(0));
+    time::sleep(Duration::from_millis(500)).await;
+    let mut replacement = TcpStream::connect(config.listen_on).await.unwrap();
+    assert!(
+        time::timeout(Duration::from_millis(200), replacement.read(&mut byte))
+            .await
+            .is_err(),
+        "replacement TLS handshake should remain pending"
+    );
+
+    let _ = shutdown.send(true);
+    time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("proxy did not shut down with pending handshakes")
+        .unwrap()
+        .unwrap();
     upstream_handle.abort();
 }
 

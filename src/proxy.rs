@@ -22,8 +22,9 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{collections::HashSet, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     select,
+    sync::Semaphore,
     task::{self, JoinHandle},
     time,
 };
@@ -35,6 +36,11 @@ use tokio_rustls::{
     },
 };
 use tracing::{Instrument, debug, debug_span, error, info, warn};
+
+/// Maximum time a single TLS handshake may remain incomplete.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of concurrent TLS handshakes; excess connections are closed.
+pub const MAX_PENDING_TLS_HANDSHAKES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ProxyHandler {
@@ -256,6 +262,33 @@ where
     }
 }
 
+async fn accept_tls(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    handshake_timeout: Duration,
+    rx: &mut ShutdownReceiver,
+) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+    select! {
+        result = time::timeout(handshake_timeout, acceptor.accept(stream)) => {
+            match result {
+                Ok(Ok(stream)) => Some(stream),
+                Ok(Err(err)) => {
+                    warn!(error = ?err, "Error accepting TLS connection");
+                    None
+                }
+                Err(_) => {
+                    warn!("TLS handshake timed out; closing connection");
+                    None
+                }
+            }
+        }
+        _ = wait_for_shutdown(rx) => {
+            debug!("shutdown signal received during TLS handshake");
+            None
+        }
+    }
+}
+
 pub async fn listener(
     cfg: &Config,
     credentials_provider: CachedCredentialsProvider,
@@ -274,6 +307,7 @@ pub async fn listener(
     } else {
         None
     };
+    let pending_handshakes = Arc::new(Semaphore::new(MAX_PENDING_TLS_HANDSHAKES));
 
     let task = task::spawn(async move {
         let cloned_rx = rx.clone();
@@ -289,22 +323,21 @@ pub async fn listener(
                     let mut rx = cloned_rx.clone();
 
                     if let Some(tls_acceptor) = tls_acceptor.clone() {
+                        let permit = match pending_handshakes.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                warn!(from=%addr, "Too many pending TLS handshakes; closing connection");
+                                continue;
+                            }
+                        };
+
                         task::spawn(async move {
-                            let stream = select! {
-                                result = tls_acceptor.accept(stream) => {
-                                    match result {
-                                        Ok(stream) => stream,
-                                        Err(err) => {
-                                            warn!(error = ?err, "Error accepting TLS connection");
-                                            return;
-                                        }
-                                    }
-                                }
-                                _ = wait_for_shutdown(&mut rx) => {
-                                    debug!("shutdown signal received during TLS handshake");
-                                    return;
-                                }
+                            let Some(stream) =
+                                accept_tls(&tls_acceptor, stream, TLS_HANDSHAKE_TIMEOUT, &mut rx).await
+                            else {
+                                return;
                             };
+                            drop(permit);
 
                             serve_connection(TokioIo::new(stream), handler, rx).await;
                         });
@@ -332,7 +365,8 @@ mod tests {
     use crate::{config::Config, credentials::CachedCredentialsProvider};
     use aws_config::BehaviorVersion;
     use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
-    use rustls::crypto::CryptoProvider;
+    use rcgen::generate_simple_self_signed;
+    use rustls::{crypto::CryptoProvider, pki_types::PrivatePkcs8KeyDer};
     use std::{
         io::{Read, Write},
         net::{Shutdown, SocketAddr},
@@ -549,5 +583,44 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_timeout_closes_stalled_connection() {
+        init().await;
+
+        let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, mut rx) = watch::channel(false);
+
+        let server = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_tls(&acceptor, stream, Duration::from_millis(200), &mut rx).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0_u8; 1];
+        assert!(
+            time::timeout(Duration::from_millis(100), client.read(&mut byte))
+                .await
+                .is_err(),
+            "stalled handshake should not produce a response"
+        );
+
+        let read = time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .expect("handshake deadline did not close the connection")
+            .unwrap();
+        assert_eq!(read, 0, "expected the stalled connection to be closed");
+        assert!(server.await.unwrap().is_none());
     }
 }
