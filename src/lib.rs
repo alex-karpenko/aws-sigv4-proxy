@@ -1,5 +1,6 @@
 pub mod client;
 pub mod config;
+pub mod credentials;
 pub mod proxy;
 pub mod request_id;
 pub mod signals;
@@ -8,7 +9,7 @@ pub mod utils;
 
 #[cfg(test)]
 mod tests {
-    use aws_config::{BehaviorVersion, SdkConfig, meta::region::RegionProviderChain};
+    use aws_config::{BehaviorVersion, Region, SdkConfig};
     use aws_credential_types::Credentials;
     use dtor::dtor;
     use std::{env, thread};
@@ -27,6 +28,7 @@ mod tests {
     const LOCALSTACK_IMAGE_TAG: &str = "4.6";
     const LOCALSTACK_IMAGE_DEFAULT_WAIT: u64 = 3000;
     const LOCALSTACK_DEFAULT_PORT: u16 = 4566;
+    const LOCALSTACK_DEFAULT_REGION: &str = "us-east-1";
 
     static LOCALSTACK_CONTAINER: OnceCell<RwLock<Option<ContainerAsync<LocalStackImage>>>> = OnceCell::const_new();
 
@@ -101,10 +103,9 @@ mod tests {
             let config = INITED
                 .get_or_init(async || {
                     let credentials = Credentials::new("localstack", "localstack", None, None, "test");
-                    let region_provider = RegionProviderChain::default_provider().or_else("us-east-1");
 
                     aws_config::defaults(BehaviorVersion::latest())
-                        .region(region_provider)
+                        .region(Region::new(LOCALSTACK_DEFAULT_REGION))
                         .credentials_provider(credentials)
                         .endpoint_url(format!(
                             "http://{}:{}",

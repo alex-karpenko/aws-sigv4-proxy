@@ -372,15 +372,17 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4-proxy"
-version = "0.1.14"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
  "aws-sigv4",
+ "aws-smithy-async",
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "clap",
  "dtor",
  "http",
