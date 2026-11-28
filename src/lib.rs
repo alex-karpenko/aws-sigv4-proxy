@@ -1,5 +1,6 @@
 pub mod client;
 pub mod config;
+pub mod credentials;
 pub mod proxy;
 pub mod request_id;
 pub mod signals;

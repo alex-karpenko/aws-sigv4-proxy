@@ -1,6 +1,6 @@
 use anyhow::Error;
 use aws_config::{AppName, BehaviorVersion, Region, SdkConfig};
-use aws_credential_types::provider::ProvideCredentials;
+use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_smithy_runtime::client::identity::IdentityCache;
 use clap::Parser;
 use http::{HeaderName, Uri};
@@ -16,6 +16,10 @@ pub const DEFAULT_LISTEN_ON: &str = "0.0.0.0:8080";
 pub const DEFAULT_UTILITY_PORT: u16 = 9090;
 
 const DEFAULT_IDENTITY_CACHE_BUFFER_TIME: Duration = Duration::from_secs(60);
+// Keep the buffer below the SDK's 15-minute default expiration so credentials
+// without an explicit expiry are still cached instead of expiring immediately.
+const MAX_IDENTITY_CACHE_BUFFER_TIME: Duration = Duration::from_secs(300);
+const MIN_IDENTITY_CACHE_DEFAULT_EXPIRATION: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -79,12 +83,12 @@ pub struct Config {
 
 impl Config {
     pub async fn load_default_aws_config(&self) -> anyhow::Result<SdkConfig> {
-        let buffer_time = self
-            .signature_lifetime
-            .map(Duration::from_secs)
-            .unwrap_or(Duration::ZERO)
-            + DEFAULT_IDENTITY_CACHE_BUFFER_TIME;
-        let identity_cache = IdentityCache::lazy().buffer_time(buffer_time).build();
+        let buffer_time = self.identity_cache_buffer_time();
+        let default_expiration = (buffer_time + Duration::from_secs(60)).max(MIN_IDENTITY_CACHE_DEFAULT_EXPIRATION);
+        let identity_cache = IdentityCache::lazy()
+            .buffer_time(buffer_time)
+            .default_expiration(default_expiration)
+            .build();
         let aws_config = aws_config::defaults(BehaviorVersion::latest()).identity_cache(identity_cache);
 
         // Set region if provided
@@ -98,17 +102,27 @@ impl Config {
         Ok(aws_config.app_name(AppName::new(env!("CARGO_PKG_NAME"))?).load().await)
     }
 
-    pub async fn get_credentials_provider(&self, aws_config: &SdkConfig) -> Box<dyn ProvideCredentials> {
+    fn identity_cache_buffer_time(&self) -> Duration {
+        self.signature_lifetime
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::ZERO)
+            .saturating_add(DEFAULT_IDENTITY_CACHE_BUFFER_TIME)
+            .min(MAX_IDENTITY_CACHE_BUFFER_TIME)
+    }
+
+    pub async fn get_credentials_provider(&self, aws_config: &SdkConfig) -> SharedCredentialsProvider {
         if let Some(role_arn) = self.assume_role.as_ref() {
             let provider = aws_config::sts::AssumeRoleProvider::builder(role_arn)
                 .session_name(format!("{}-v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
                 .configure(aws_config)
                 .build()
                 .await;
-            Box::new(provider)
+            SharedCredentialsProvider::new(provider)
         } else {
-            let provider = aws_config.credentials_provider().unwrap();
-            Box::new(provider)
+            aws_config
+                .credentials_provider()
+                .expect("AWS credentials provider is not configured")
+                .clone()
         }
     }
 
@@ -210,6 +224,21 @@ mod tests {
             Config::parse_listen_on("12345:12345"),
             Err(String::from("invalid IP address"))
         );
+    }
+
+    #[rstest]
+    #[case(None, 60)]
+    #[case(Some(120), 180)]
+    #[case(Some(3600), 300)]
+    fn test_identity_cache_buffer_time(#[case] signature_lifetime: Option<u64>, #[case] expected_secs: u64) {
+        let lifetime = signature_lifetime.map(|value| value.to_string());
+        let mut args = vec!["test", "--forward-to", "http://localhost"];
+        if let Some(lifetime) = &lifetime {
+            args.extend(["--signature-lifetime", lifetime]);
+        }
+
+        let config = Config::parse_from(args);
+        assert_eq!(config.identity_cache_buffer_time(), Duration::from_secs(expected_secs));
     }
 
     #[test]

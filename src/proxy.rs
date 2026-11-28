@@ -1,11 +1,11 @@
 use crate::{
     client::{HttpsClient, create_https_client},
     config::Config,
+    credentials::CachedCredentialsProvider,
     request_id,
     signals::ShutdownReceiver,
     signer::ProxySigner,
 };
-use aws_credential_types::provider::ProvideCredentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
     HeaderName, Request, Response, StatusCode, Uri,
@@ -46,7 +46,7 @@ pub struct ProxyHandler {
 }
 
 impl ProxyHandler {
-    pub fn new(config: &Config, credentials_provider: Box<dyn ProvideCredentials>) -> anyhow::Result<Self> {
+    pub fn new(config: &Config, credentials_provider: CachedCredentialsProvider) -> anyhow::Result<Self> {
         let signer = ProxySigner::new(config, credentials_provider);
         let forward_to = config.forward_to.clone();
         let client = create_https_client(config)?;
@@ -175,7 +175,7 @@ impl Service<Request<Incoming>> for ProxyHandler {
 
 pub async fn listener(
     cfg: &Config,
-    credentials_provider: Box<dyn ProvideCredentials>,
+    credentials_provider: CachedCredentialsProvider,
     mut rx: ShutdownReceiver,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     let req_handler = Arc::new(ProxyHandler::new(cfg, credentials_provider)?);
@@ -259,9 +259,10 @@ mod tests {
     use super::*;
     use crate::{
         config::{Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT},
+        credentials::CachedCredentialsProvider,
         tests::LocalStack,
     };
-    use aws_config::SdkConfig;
+    use aws_config::{BehaviorVersion, SdkConfig};
     use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
     use aws_sdk_s3::primitives::{ByteStream, SdkBody};
     use http::Method;
@@ -354,9 +355,14 @@ mod tests {
 
     async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
         let credentials = Credentials::new("test", "test", None, None, "test");
-        let provider = Box::new(SharedCredentialsProvider::new(credentials));
+        let provider = SharedCredentialsProvider::new(credentials);
+        let aws_config = aws_config::defaults(BehaviorVersion::latest())
+            .credentials_provider(provider.clone())
+            .load()
+            .await;
+        let cached_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = listener(config, provider, shutdown_rx).await.unwrap();
+        let handle = listener(config, cached_provider, shutdown_rx).await.unwrap();
         (shutdown_tx, handle)
     }
 
@@ -548,7 +554,8 @@ mod tests {
         init().await;
 
         let (config, aws_config) = get_test_local_config(Some("s3".to_string()), None).await.unwrap();
-        let credentials_provider = config.get_credentials_provider(&aws_config).await;
+        let provider = config.get_credentials_provider(&aws_config).await;
+        let credentials_provider = CachedCredentialsProvider::new(&aws_config, provider).unwrap();
 
         let endpoint = aws_config.endpoint_url().unwrap();
         let body = ByteStream::new(SdkBody::from("test-body"));
