@@ -90,26 +90,90 @@ impl Drop for ChildGuard {
     }
 }
 
-async fn wait_for_utility(addr: SocketAddr, child: &mut ChildGuard) {
-    for _ in 0..200 {
+fn proxy_command(forward_to: &str, listen_on: SocketAddr, utility_port: u16, extra: &[String]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"));
+    command
+        .arg("--forward-to")
+        .arg(forward_to)
+        .arg("--service")
+        .arg("s3")
+        .arg("--listen-on")
+        .arg(listen_on.to_string())
+        .arg("--utility-port")
+        .arg(utility_port.to_string())
+        .args(extra)
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_CONFIG_FILE", "/dev/null")
+        .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
+    command
+}
+
+/// Checks that the utility listener belongs to a live child and answers the
+/// health request. Returns `false` for address collisions or startup failures
+/// so the caller can retry with different ports.
+async fn wait_for_utility(addr: SocketAddr, child: &mut ChildGuard) -> bool {
+    for _ in 0..100 {
+        match child.child().try_wait() {
+            Ok(None) => {}
+            _ => return false,
+        }
+
         match TcpStream::connect(addr).await {
             Ok(mut stream) => {
-                stream
+                if stream
                     .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     .await
-                    .unwrap();
-                return;
+                    .is_err()
+                {
+                    return false;
+                }
+
+                let mut response = Vec::new();
+                match time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response)).await {
+                    Ok(Ok(_)) => {}
+                    _ => return false,
+                }
+                let response = String::from_utf8_lossy(&response);
+                return response.starts_with("HTTP/1.1 200")
+                    && response.contains("OK\n")
+                    && matches!(child.child().try_wait(), Ok(None));
             }
             Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
                 time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => panic!("unexpected connection error: {err}"),
+            Err(_) => return false,
         }
     }
-    panic!(
-        "utility listener {addr} did not start; child status: {:?}",
-        child.child().try_wait()
-    );
+    false
+}
+
+/// Spawns the proxy with fresh ephemeral ports, retrying when another parallel
+/// test claims one between port selection and process startup.
+async fn start_proxy_child(forward_to: &str, extra: &[String]) -> (ChildGuard, SocketAddr, u16) {
+    let mut last_status = None;
+    for attempt in 0..5 {
+        let (listen_on, utility_addr) = free_addrs();
+        let mut child = ChildGuard::new(
+            proxy_command(forward_to, listen_on, utility_addr.port(), extra)
+                .spawn()
+                .unwrap(),
+        );
+
+        if wait_for_utility(utility_addr, &mut child).await {
+            return (child, listen_on, utility_addr.port());
+        }
+
+        last_status = Some(match child.child().try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            Ok(None) => "still running".to_owned(),
+            Err(err) => err.to_string(),
+        });
+        time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+    }
+    panic!("proxy did not start after 5 attempts; last status: {last_status:?}");
 }
 
 async fn start_slow_upstream(delay: Duration) -> (SocketAddr, oneshot::Receiver<()>, JoinHandle<()>) {
@@ -166,31 +230,7 @@ async fn read_framed_response(stream: &mut TcpStream) -> String {
 #[tokio::test]
 async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
     let (upstream, request_received, upstream_handle) = start_slow_upstream(Duration::from_millis(500)).await;
-    let (listen_on, utility_addr) = free_addrs();
-    let utility_port = utility_addr.port();
-    let mut child = ChildGuard::new(
-        Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"))
-            .args([
-                "--forward-to",
-                &format!("http://{upstream}"),
-                "--service",
-                "s3",
-                "--listen-on",
-                &listen_on.to_string(),
-                "--utility-port",
-                &utility_port.to_string(),
-            ])
-            .env("AWS_ACCESS_KEY_ID", "test")
-            .env("AWS_SECRET_ACCESS_KEY", "test")
-            .env("AWS_REGION", "us-east-1")
-            .env("AWS_EC2_METADATA_DISABLED", "true")
-            .env("AWS_CONFIG_FILE", "/dev/null")
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-            .spawn()
-            .unwrap(),
-    );
-
-    wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port), &mut child).await;
+    let (mut child, listen_on, _) = start_proxy_child(&format!("http://{upstream}"), &[]).await;
 
     // Deliberately omit `Connection: close` and keep the socket open while the
     // process shuts down. Graceful shutdown must close the connection itself.
@@ -219,35 +259,13 @@ async fn sigterm_waits_for_in_flight_requests_and_exits_cleanly() {
 async fn sigterm_interrupts_incomplete_tls_handshake() {
     let dir = TempDir::new();
     let (cert, key) = write_self_signed_cert(&dir);
-    let (listen_on, utility_addr) = free_addrs();
-    let utility_port = utility_addr.port();
-    let mut child = ChildGuard::new(
-        Command::new(env!("CARGO_BIN_EXE_aws-sigv4-proxy"))
-            .args([
-                "--forward-to",
-                "http://127.0.0.1:1",
-                "--service",
-                "s3",
-                "--listen-on",
-                &listen_on.to_string(),
-                "--utility-port",
-                &utility_port.to_string(),
-                "--cert",
-                cert.to_str().unwrap(),
-                "--key",
-                key.to_str().unwrap(),
-            ])
-            .env("AWS_ACCESS_KEY_ID", "test")
-            .env("AWS_SECRET_ACCESS_KEY", "test")
-            .env("AWS_REGION", "us-east-1")
-            .env("AWS_EC2_METADATA_DISABLED", "true")
-            .env("AWS_CONFIG_FILE", "/dev/null")
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-            .spawn()
-            .unwrap(),
-    );
-
-    wait_for_utility(SocketAddr::new(listen_on.ip(), utility_port), &mut child).await;
+    let extra = vec![
+        "--cert".to_owned(),
+        cert.to_str().unwrap().to_owned(),
+        "--key".to_owned(),
+        key.to_str().unwrap().to_owned(),
+    ];
+    let (mut child, listen_on, _) = start_proxy_child("http://127.0.0.1:1", &extra).await;
 
     // Connect but never send a ClientHello: the listener must not park in the
     // TLS accept future where it cannot observe the shutdown signal.
@@ -270,4 +288,22 @@ async fn sigterm_interrupts_incomplete_tls_handshake() {
 
     let status = child.wait_bounded(Duration::from_secs(10)).await;
     assert!(status.success(), "proxy exited with {status}");
+}
+
+#[tokio::test]
+async fn readiness_check_requires_a_health_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut byte = [0_u8; 1];
+        let _ = stream.read(&mut byte).await;
+        // Hold the connection open without sending a health response.
+        time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut child = ChildGuard::new(Command::new("sleep").arg("30").spawn().unwrap());
+
+    assert!(!wait_for_utility(addr, &mut child).await);
+
+    accepted.abort();
 }

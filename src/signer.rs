@@ -56,7 +56,8 @@ impl ProxySigner {
     ///
     /// `aws-sigv4` expects an encoded URI. S3 must encode raw bytes such as
     /// `=` once, while existing `%XX` escapes and `/` separators (including
-    /// repeated ones) are preserved verbatim.
+    /// repeated ones) are preserved. Escape hex digits are normalized to
+    /// uppercase because that is what S3 signs.
     pub(crate) fn canonicalize_path_and_query(&self, path_and_query: &PathAndQuery) -> anyhow::Result<PathAndQuery> {
         if self.service != "s3" {
             return Ok(path_and_query.clone());
@@ -102,9 +103,9 @@ impl ProxySigner {
 
 /// Percent-encodes raw bytes in an S3 URI path exactly once.
 ///
-/// Existing `%XX` escapes are copied unchanged so they are not double-encoded,
-/// and `/` is copied unchanged so repeated slashes survive. Characters outside
-/// the RFC 3986 unreserved set are encoded with uppercase hex.
+/// Existing `%XX` escapes are kept as escapes rather than double-encoded, and
+/// `/` is copied unchanged so repeated slashes survive. All hex digits are
+/// normalized to uppercase, which is what S3 signs.
 fn canonicalize_s3_path(path: &str) -> Cow<'_, str> {
     let bytes = path.as_bytes();
     let mut encoded = String::with_capacity(bytes.len());
@@ -121,8 +122,8 @@ fn canonicalize_s3_path(path: &str) -> Cow<'_, str> {
             && bytes[index + 2].is_ascii_hexdigit()
         {
             encoded.push('%');
-            encoded.push(bytes[index + 1] as char);
-            encoded.push(bytes[index + 2] as char);
+            encoded.push((bytes[index + 1] as char).to_ascii_uppercase());
+            encoded.push((bytes[index + 2] as char).to_ascii_uppercase());
             index += 3;
         } else {
             encoded.push_str(&format!("%{byte:02X}"));
@@ -399,7 +400,7 @@ mod tests {
             "/bucket/a%20b//year%3D2026/file.parquet"
         );
         assert_eq!(canonicalize_s3_path("/bucket/a+b"), "/bucket/a%2Bb");
-        assert_eq!(canonicalize_s3_path("/bucket/%2f//key"), "/bucket/%2f//key");
+        assert_eq!(canonicalize_s3_path("/bucket/%2f//key"), "/bucket/%2F//key");
     }
 
     #[tokio::test]
@@ -412,6 +413,7 @@ mod tests {
         for url in [
             "https://s3.us-east-1.amazonaws.com/bucket/year=2026/file.parquet",
             "https://s3.us-east-1.amazonaws.com/bucket/year%3D2026/file.parquet",
+            "https://s3.us-east-1.amazonaws.com/bucket/year%3d2026/file.parquet",
         ] {
             let uri: http::Uri = url.parse().unwrap();
             let canonical = signer

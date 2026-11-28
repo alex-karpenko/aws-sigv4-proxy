@@ -163,35 +163,56 @@ impl Config {
         // Longest suffixes must be checked first: `vpce.amazonaws.com.cn`
         // also ends with `amazonaws.com.cn`, and `vpce.amazonaws.com` also
         // ends with `amazonaws.com`.
-        let labels = match parts.as_slice() {
-            [.., "api", "amazonwebservices", "com", "cn"] => &parts[..parts.len() - 4],
-            [.., "vpce", "amazonaws", "com", "cn"] => &parts[..parts.len() - 4],
-            [.., "amazonaws", "com", "cn"] => &parts[..parts.len() - 3],
-            [.., "vpce", "amazonaws", "com"] => &parts[..parts.len() - 3],
-            [.., "amazonaws", "com"] => &parts[..parts.len() - 2],
-            [.., "api", "aws"] => &parts[..parts.len() - 2],
+        let (labels, is_vpce) = match parts.as_slice() {
+            [.., "api", "amazonwebservices", "com", "cn"] => (&parts[..parts.len() - 4], false),
+            [.., "vpce", "amazonaws", "com", "cn"] => (&parts[..parts.len() - 4], true),
+            [.., "amazonaws", "com", "cn"] => (&parts[..parts.len() - 3], false),
+            [.., "vpce", "amazonaws", "com"] => (&parts[..parts.len() - 3], true),
+            [.., "amazonaws", "com"] => (&parts[..parts.len() - 2], false),
+            [.., "api", "aws"] => (&parts[..parts.len() - 2], false),
             _ => return None,
         };
 
         // Dualstack endpoints carry an extra `dualstack` label before the region.
-        let labels = labels
+        let mut labels = labels
             .iter()
             .copied()
             .filter(|label| *label != "dualstack")
             .collect::<Vec<_>>();
 
-        let service = match labels.as_slice() {
-            [.., service, region_label] if *region_label == region => *service,
-            [.., region_label, service] if *region_label == region => *service,
-            _ => return None,
+        let region_index = if labels.last() == Some(&region) {
+            labels.len() - 1
+        } else if labels.len() >= 2 && labels[labels.len() - 2] == region {
+            labels.len() - 2
+        } else {
+            return None;
         };
+        labels.remove(region_index);
 
-        // VPC endpoint prefixes follow `vpce-<id>` and are not service codes.
-        if service.starts_with("vpce-") {
+        // VPC endpoint hostnames prefix the service with a VPC endpoint ID or
+        // a bucket name. Neither belongs to the SigV4 service identifier.
+        if is_vpce && !labels.is_empty() {
+            labels.remove(0);
+        }
+        if labels.is_empty() || labels[0].starts_with("vpce-") {
             return None;
         }
 
-        Some(signing_service_from_endpoint(service).to_string())
+        // Match the complete service portion before falling back to a single
+        // label. AWS has services such as `routes.geo` and `places.geo` whose
+        // final label is not their signing name.
+        let endpoint = labels
+            .iter()
+            .map(|label| normalize_endpoint_label(label).to_owned())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(service) = crate::aws_signing_names::signing_name_for_endpoint(&endpoint) {
+            return Some(service.to_owned());
+        }
+
+        labels
+            .last()
+            .map(|service| signing_service_from_endpoint(service).to_owned())
     }
 
     fn parse_listen_on(s: &str) -> Result<SocketAddr, String> {
@@ -234,27 +255,27 @@ impl Config {
     }
 }
 
+/// Removes the DNS-only `-fips` suffix from an endpoint label.
+fn normalize_endpoint_label(label: &str) -> &str {
+    label.strip_suffix("-fips").unwrap_or(label)
+}
+
 /// Maps an endpoint hostname label to the SigV4 signing service name.
 ///
 /// FIPS endpoints keep `-fips` in DNS but sign with the base service name.
-/// A few services also use a DNS code that differs from the credential-scope
-/// name. Endpoint inference and explicit `--service` values are both
-/// canonicalized through this mapping.
+/// DNS codes that differ from the credential-scope name are resolved from the
+/// generated AWS model table. Endpoint inference and explicit `--service`
+/// values are both canonicalized through this mapping.
 pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
-    let service = service.strip_suffix("-fips").unwrap_or(service);
+    let service = normalize_endpoint_label(service);
+    // Composite endpoint labels are not standalone AWS models, so they are not
+    // present in the generated table.
     match service {
-        // S3 Control and S3 Access Point endpoints sign with S3.
-        "s3-control" | "s3-accesspoint" => "s3",
-        // Bedrock Runtime and Agents endpoints sign with Bedrock.
-        "bedrock-runtime" | "bedrock-agent-runtime" | "bedrock-agent" => "bedrock",
-        // AWS service models map these endpoint prefixes to different signing
-        // names: SES (`email`), AppConfig (`appconfigdata`), and DynamoDB
-        // (`streams-dynamodb`) respectively.
-        "email" => "ses",
-        "appconfigdata" => "appconfig",
-        "streams-dynamodb" => "dynamodb",
-        _ => service,
+        "s3-control" | "s3-accesspoint" => return "s3",
+        "bedrock-runtime" | "bedrock-agent-runtime" | "bedrock-agent" => return "bedrock",
+        _ => {}
     }
+    crate::aws_signing_names::signing_name_for_endpoint(&service.to_ascii_lowercase()).unwrap_or(service)
 }
 
 #[cfg(test)]
@@ -396,6 +417,11 @@ mod tests {
     #[case("https://email.us-east-1.api.aws", "us-east-1", None, Some("ses"))]
     #[case("https://appconfigdata.us-east-1.api.aws", "us-east-1", None, Some("appconfig"))]
     #[case("https://streams-dynamodb.us-east-1.api.aws", "us-east-1", None, Some("dynamodb"))]
+    #[case("https://routes.geo.us-east-1.api.aws", "us-east-1", None, Some("geo-routes"))]
+    #[case("https://places.geo.us-east-1.api.aws", "us-east-1", None, Some("geo-places"))]
+    #[case("https://maps.geo.us-east-1.api.aws", "us-east-1", None, Some("geo-maps"))]
+    #[case("https://routes.geo-fips.us-east-1.api.aws", "us-east-1", None, Some("geo-routes"))]
+    #[case("https://sms-voice.pinpoint.us-east-1.api.aws", "us-east-1", None, Some("sms-voice"))]
     #[case(
         "https://sts.cn-north-1.api.amazonwebservices.com.cn",
         "cn-north-1",
@@ -463,6 +489,28 @@ mod tests {
         } else {
             assert!(resolved.is_err());
         }
+    }
+
+    #[test]
+    fn resolver_matches_botocore_us_east_1_dualstack_models() {
+        let fixture = include_str!("../tests/data/botocore-1.44.13-us-east-1-dualstack.tsv");
+        let mut cases = 0;
+
+        for line in fixture.lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (host, expected) = line.split_once('\t').unwrap();
+            let config = Config::for_tests(format!("https://{host}"), None, Some("us-east-1"));
+            assert_eq!(
+                config.resolve_service_from_url("us-east-1").as_deref(),
+                Some(expected),
+                "{host}"
+            );
+            cases += 1;
+        }
+
+        assert_eq!(cases, 321);
     }
 
     #[rstest]

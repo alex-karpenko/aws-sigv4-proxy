@@ -181,7 +181,9 @@ fn remaining_transfer_codings(headers: &HeaderMap) -> Vec<String> {
                 .collect::<Vec<_>>(),
             Err(_) => vec!["<invalid>".to_owned()],
         })
-        .filter(|coding| coding != "chunked")
+        // RFC 9112 requires recipients to ignore a reasonable number of empty
+        // list elements; Hyper already ignores them when framing the body.
+        .filter(|coding| !coding.is_empty() && coding != "chunked")
         .collect()
 }
 
@@ -543,9 +545,18 @@ mod tests {
         headers.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         assert!(remaining_transfer_codings(&headers).is_empty());
 
+        headers.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static(" , chunked"));
+        assert!(remaining_transfer_codings(&headers).is_empty());
+
         headers.insert(
             http::header::TRANSFER_ENCODING,
             HeaderValue::from_static("gzip, chunked"),
+        );
+        assert_eq!(remaining_transfer_codings(&headers), ["gzip"]);
+
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("gzip, , chunked"),
         );
         assert_eq!(remaining_transfer_codings(&headers), ["gzip"]);
     }

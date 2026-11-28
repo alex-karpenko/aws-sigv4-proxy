@@ -266,8 +266,8 @@ pub async fn start_signature_validating_upstream() -> (
                 && bytes[index + 2].is_ascii_hexdigit()
             {
                 encoded.push('%');
-                encoded.push(bytes[index + 1] as char);
-                encoded.push(bytes[index + 2] as char);
+                encoded.push((bytes[index + 1] as char).to_ascii_uppercase());
+                encoded.push((bytes[index + 2] as char).to_ascii_uppercase());
                 index += 3;
             } else {
                 encoded.push_str(&format!("%{byte:02X}"));

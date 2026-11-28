@@ -1,3 +1,4 @@
+mod aws_signing_names;
 pub mod client;
 pub mod config;
 pub mod credentials;

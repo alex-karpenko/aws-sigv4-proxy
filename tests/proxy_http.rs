@@ -207,6 +207,27 @@ async fn unsupported_request_transfer_coding_is_rejected_before_body_is_sent() {
 }
 
 #[tokio::test]
+async fn empty_transfer_coding_elements_are_ignored() {
+    let (upstream, mut requests, upstream_handle) = start_capture_upstream(StatusCode::OK, "ok").await;
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
+
+    let response = send_raw(
+        config.listen_on,
+        "POST /bucket/key HTTP/1.1\r\nHost: client.example\r\nTransfer-Encoding: , chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("ok"), "{response}");
+
+    let captured = recv_captured(&mut requests).await;
+    assert_eq!(captured.parts.uri.path(), "/bucket/key");
+
+    handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
 async fn chunked_response_body_is_forwarded_as_identity() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nd\r\nhello chunked\r\n0\r\n\r\n",
@@ -452,7 +473,11 @@ async fn proxy_signature_validates_s3_keys_with_literal_and_escaped_equals() {
     let mut config = test_config(format!("http://{upstream}"));
     let (_shutdown, handle) = start_proxy(&mut config).await;
 
-    for path in ["/bucket/year=2026/file.parquet", "/bucket/year%3D2026/file.parquet"] {
+    for path in [
+        "/bucket/year=2026/file.parquet",
+        "/bucket/year%3D2026/file.parquet",
+        "/bucket/year%3d2026/file.parquet",
+    ] {
         let mut client = FramedClient::connect(config.listen_on).await;
         let response = client
             .request(&format!("GET {path} HTTP/1.1\r\nHost: client.example\r\n\r\n"))
