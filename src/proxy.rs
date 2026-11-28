@@ -6,7 +6,6 @@ use crate::{
     signals::{ShutdownReceiver, wait_for_shutdown},
     signer::ProxySigner,
 };
-use aws_sigv4::http_request::{SignableBody, SignableRequest};
 use http::{
     HeaderMap, HeaderName, Request, Response, StatusCode, Uri,
     request::Parts,
@@ -77,9 +76,9 @@ impl ProxyHandler {
         debug!(?original_path_and_query);
 
         let uri = Uri::builder()
-            .scheme(self.target_scheme.clone())
-            .authority(self.target_authority.clone())
-            .path_and_query(original_path_and_query.clone())
+            .scheme(self.target_scheme)
+            .authority(self.target_authority)
+            .path_and_query(original_path_and_query)
             .build()?;
         debug!(?uri);
 
@@ -87,7 +86,7 @@ impl ProxyHandler {
         // only to this connection. Names listed in `Connection` are hop-by-hop
         // as well, per RFC 9110.
         let connection_tokens = connection_options(&parts.headers);
-        let headers = parts
+        let request_builder = parts
             .headers
             .iter()
             .filter(|(name, _value)| {
@@ -99,39 +98,17 @@ impl ProxyHandler {
                     && name.as_str() != "x-amz-security-token"
                     && is_forwardable_header(name, &connection_tokens)
             })
-            .collect::<Vec<_>>();
-        debug!(?headers);
+            .fold(Request::builder(), |builder, (name, value)| builder.header(name, value));
 
         let method = parts.method;
         let is_head_request = method == http::Method::HEAD;
-        // S3's canonical request encodes raw path bytes such as `=` once. The
-        // upstream must still receive the original URI so the object key is
-        // unchanged; only the signer sees the canonical form.
-        let signing_uri = self.signer.canonicalize_path_and_query(&original_path_and_query)?;
-        let signable_request = SignableRequest::new(
-            method.as_str(),
-            format!("{}://{}{}", self.target_scheme, self.target_authority, signing_uri),
-            headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), std::str::from_utf8(v.as_bytes()).unwrap())),
-            SignableBody::Bytes(&body),
-        )?;
-        debug!(?signable_request);
-
-        // Sign and then apply the signature to the request.
-        let signing_instructions = self.signer.sign(signable_request).await?;
-        let mut signed_request = headers
-            .iter()
-            .fold(http::Request::builder(), |b, (n, v)| b.header(*n, *v))
-            .uri(uri)
-            .method(method)
-            .body(Full::<Bytes>::from(body))?;
-
+        let mut signed_request = request_builder.uri(uri).method(method).body(body)?;
+        let signing_instructions = self.signer.sign_http_request(&signed_request).await?;
         signing_instructions.apply_to_request_http1x(&mut signed_request);
         debug!(?signed_request);
 
         match time::timeout(self.request_timeout, async {
-            let response = self.client.request(signed_request).await?;
+            let response = self.client.request(signed_request.map(Full::new)).await?;
             let (mut parts, body) = response.into_parts();
 
             // The same caveat applies to responses: only `chunked` framing is
@@ -171,20 +148,24 @@ impl ProxyHandler {
 /// coding (for example `gzip`) is still applied to the collected bytes. Those
 /// bytes cannot be forwarded as an identity body.
 fn remaining_transfer_codings(headers: &HeaderMap) -> Vec<String> {
-    headers
+    let mut codings = headers
         .get_all(http::header::TRANSFER_ENCODING)
         .iter()
         .flat_map(|value| match value.to_str() {
             Ok(value) => value
                 .split(',')
-                .map(|coding| coding.split(';').next().unwrap_or(coding).trim().to_ascii_lowercase())
+                .map(|coding| coding.trim().to_ascii_lowercase())
                 .collect::<Vec<_>>(),
             Err(_) => vec!["<invalid>".to_owned()],
         })
-        // RFC 9112 requires recipients to ignore a reasonable number of empty
-        // list elements; Hyper already ignores them when framing the body.
-        .filter(|coding| !coding.is_empty() && coding != "chunked")
-        .collect()
+        .collect::<Vec<_>>();
+    // Hyper decodes exactly one layer when the last element of the last
+    // header is the bare token "chunked". A trailing comma changes that decision.
+    if codings.last().is_some_and(|last| last == "chunked") {
+        codings.pop();
+    }
+    codings.retain(|coding| !coding.is_empty());
+    codings
 }
 
 /// Returns the header names listed in `Connection` headers, lowercased.

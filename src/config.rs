@@ -134,20 +134,32 @@ impl Config {
                 .ok_or_else(|| Error::msg("unable to determine region from AWS config"))?
                 .to_string(),
         };
+        let service = self.get_service(&region)?;
+        // Shared Location endpoints need the request path to finish inference.
+        let fixed_scope = self.legacy_location_prefix(&service).is_none();
         Ok(Self {
-            service: Some(self.get_service(&region)?),
+            service: fixed_scope.then_some(service),
             region: Some(region),
             ..self
         })
     }
 
-    fn get_service(&self, region: &str) -> anyhow::Result<String> {
+    pub(crate) fn get_service(&self, region: &str) -> anyhow::Result<String> {
         if let Some(service) = &self.service {
             Ok(signing_service_from_endpoint(service).to_owned())
         } else if let Some(service) = self.resolve_service_from_url(region) {
             Ok(service)
         } else {
             Err(Error::msg("unable to determine service"))
+        }
+    }
+
+    pub(crate) fn legacy_location_prefix(&self, service: &str) -> Option<&'static str> {
+        match (self.service.as_deref(), service) {
+            (None, "geo-maps") => Some("/maps/v0/"),
+            (None, "geo-places") => Some("/places/v0/"),
+            (None, "geo-routes") => Some("/routes/v0/"),
+            _ => None,
         }
     }
 
@@ -163,13 +175,12 @@ impl Config {
         // Longest suffixes must be checked first: `vpce.amazonaws.com.cn`
         // also ends with `amazonaws.com.cn`, and `vpce.amazonaws.com` also
         // ends with `amazonaws.com`.
-        let (labels, is_vpce) = match parts.as_slice() {
-            [.., "api", "amazonwebservices", "com", "cn"] => (&parts[..parts.len() - 4], false),
-            [.., "vpce", "amazonaws", "com", "cn"] => (&parts[..parts.len() - 4], true),
-            [.., "amazonaws", "com", "cn"] => (&parts[..parts.len() - 3], false),
-            [.., "vpce", "amazonaws", "com"] => (&parts[..parts.len() - 3], true),
-            [.., "amazonaws", "com"] => (&parts[..parts.len() - 2], false),
-            [.., "api", "aws"] => (&parts[..parts.len() - 2], false),
+        let labels = match parts.as_slice() {
+            [.., "api", "amazonwebservices", "com", "cn"] | [.., "vpce", "amazonaws", "com", "cn"] => {
+                &parts[..parts.len() - 4]
+            }
+            [.., "amazonaws", "com", "cn"] | [.., "vpce", "amazonaws", "com"] => &parts[..parts.len() - 3],
+            [.., "amazonaws", "com"] | [.., "api", "aws"] => &parts[..parts.len() - 2],
             _ => return None,
         };
 
@@ -189,30 +200,22 @@ impl Config {
         };
         labels.remove(region_index);
 
-        // VPC endpoint hostnames prefix the service with a VPC endpoint ID or
-        // a bucket name. Neither belongs to the SigV4 service identifier.
-        if is_vpce && !labels.is_empty() {
-            labels.remove(0);
-        }
-        if labels.is_empty() || labels[0].starts_with("vpce-") {
-            return None;
-        }
-
-        // Match the complete service portion before falling back to a single
-        // label. AWS has services such as `routes.geo` and `places.geo` whose
-        // final label is not their signing name.
+        // Match the longest known service suffix. A bucket, account, resource
+        // type or VPC endpoint ID may precede it, including in combination.
+        let last = labels.last().filter(|label| !label.starts_with("vpce-"))?;
         let endpoint = labels
             .iter()
-            .map(|label| normalize_endpoint_label(label).to_owned())
+            .map(|label| normalize_endpoint_label(label))
             .collect::<Vec<_>>()
             .join(".");
-        if let Some(service) = crate::aws_signing_names::signing_name_for_endpoint(&endpoint) {
-            return Some(service.to_owned());
+        let mut suffix = endpoint.as_str();
+        while let Some((_, shorter)) = suffix.split_once('.') {
+            if let Some(service) = crate::aws_signing_names::signing_name_for_endpoint(suffix) {
+                return Some(service.to_owned());
+            }
+            suffix = shorter;
         }
-
-        labels
-            .last()
-            .map(|service| signing_service_from_endpoint(service).to_owned())
+        Some(signing_service_from_endpoint(last).to_owned())
     }
 
     fn parse_listen_on(s: &str) -> Result<SocketAddr, String> {
@@ -272,6 +275,7 @@ pub(crate) fn signing_service_from_endpoint(service: &str) -> &str {
     // present in the generated table.
     match service {
         "s3-control" | "s3-accesspoint" => return "s3",
+        "ddb" | "streams-ddb" => return "dynamodb",
         "bedrock-runtime" | "bedrock-agent-runtime" | "bedrock-agent" => return "bedrock",
         _ => {}
     }
@@ -440,6 +444,26 @@ mod tests {
         None,
         Some("s3")
     )]
+    #[case(
+        "https://bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case(
+        "https://accesspoint.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case(
+        "https://control.vpce-1a2b3c4d-5e6f.s3-fips.us-east-1.vpce.amazonaws.com",
+        "us-east-1",
+        None,
+        Some("s3")
+    )]
+    #[case("https://vpce-archive.s3.us-east-1.amazonaws.com", "us-east-1", None, Some("s3"))]
+    #[case("https://vpce-1a2b3c4d-5e6f.us-east-1.vpce.amazonaws.com", "us-east-1", None, None)]
     #[case("https://s3.dualstack.eu-west-1.amazonaws.com", "us-east-1", None, None)]
     #[case("https://qqq.www.com", "eu-west-1", Some("ecr"), Some("ecr"))]
     #[case("https://ec2.eu-west-1.www.com", "eu-west-1", Some("ecr"), Some("ecr"))]

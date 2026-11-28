@@ -251,6 +251,26 @@ async fn chunked_response_body_is_forwarded_as_identity() {
 }
 
 #[tokio::test]
+async fn undecoded_chunk_framing_returns_bad_gateway() {
+    let upstream = start_raw_upstream(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    );
+    let mut config = test_config(format!("http://{upstream}"));
+    let (_shutdown, handle) = start_proxy(&mut config).await;
+    let response = send_raw(
+        config.listen_on,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(
+        response.split_once("\r\n\r\n").unwrap().1,
+        "unsupported upstream transfer coding: chunked"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn unsupported_response_transfer_coding_is_rejected() {
     let upstream = start_raw_upstream(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n9\r\ngzipbytes\r\n0\r\n\r\n",

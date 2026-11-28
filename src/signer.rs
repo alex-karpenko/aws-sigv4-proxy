@@ -1,14 +1,13 @@
 use crate::{config::Config, credentials::CachedCredentialsProvider};
 use aws_sigv4::{
     http_request::{
-        PayloadChecksumKind, PercentEncodingMode, SignableRequest, SigningInstructions, SigningSettings,
+        PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningInstructions, SigningSettings,
         UriPathNormalizationMode, sign,
     },
     sign::v4,
 };
-use http::uri::PathAndQuery;
+use http::{Request, Uri};
 use std::{
-    borrow::Cow,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -17,6 +16,7 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 pub struct ProxySigner {
     service: String,
+    legacy_location_prefix: Option<&'static str>,
     region: String,
     credentials_provider: Arc<CachedCredentialsProvider>,
     signing_settings: SigningSettings,
@@ -26,17 +26,17 @@ pub struct ProxySigner {
 
 impl ProxySigner {
     pub fn new(config: &Config, credentials_provider: CachedCredentialsProvider) -> Self {
-        // Config resolution already canonicalizes DNS aliases; repeat it here
-        // for signers constructed directly from a Config so the credential
-        // scope stays consistent in every path.
-        let service = crate::config::signing_service_from_endpoint(config.service.as_ref().unwrap()).to_owned();
         let region = config.region.as_ref().unwrap().clone();
+        let service = config
+            .get_service(&region)
+            .expect("signing service must be configured or inferable");
+        let legacy_location_prefix = config.legacy_location_prefix(&service);
         let signature_lifetime = Duration::from_secs(config.signature_lifetime.unwrap_or(config.request_timeout));
 
         let mut signing_settings = SigningSettings::default();
         signing_settings.expires_in = Some(signature_lifetime);
         signing_settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
-        if service == "s3" {
+        if matches!(service.as_str(), "s3" | "s3-outposts" | "s3-object-lambda") {
             // S3 signs the URI exactly as sent: no RFC 3986 normalization and
             // no second encoding pass over existing percent escapes.
             signing_settings.percent_encoding_mode = PercentEncodingMode::Single;
@@ -45,6 +45,7 @@ impl ProxySigner {
 
         Self {
             service,
+            legacy_location_prefix,
             region,
             credentials_provider: Arc::new(credentials_provider),
             signing_settings,
@@ -58,22 +59,18 @@ impl ProxySigner {
     /// `=` once, while existing `%XX` escapes and `/` separators (including
     /// repeated ones) are preserved. Escape hex digits are normalized to
     /// uppercase because that is what S3 signs.
-    pub(crate) fn canonicalize_path_and_query(&self, path_and_query: &PathAndQuery) -> anyhow::Result<PathAndQuery> {
-        if self.service != "s3" {
-            return Ok(path_and_query.clone());
+    fn signing_uri(&self, uri: &Uri) -> anyhow::Result<Uri> {
+        if !matches!(self.signing_settings.percent_encoding_mode, PercentEncodingMode::Single) {
+            return Ok(uri.clone());
         }
-
-        let value = path_and_query.as_str();
-        let (path, query) = match value.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (value, None),
-        };
-        let path = canonicalize_s3_path(path);
-        let canonical = match query {
-            Some(query) => format!("{path}?{query}"),
-            None => path.into_owned(),
-        };
-        Ok(canonical.parse()?)
+        let mut path = canonicalize_s3_path(uri.path());
+        if let Some(query) = uri.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        let mut parts = uri.clone().into_parts();
+        parts.path_and_query = Some(path.parse()?);
+        Ok(Uri::from_parts(parts)?)
     }
 
     #[cfg(test)]
@@ -82,7 +79,34 @@ impl ProxySigner {
         self
     }
 
+    /// Signs the outgoing HTTP request with the endpoint's path and scope rules.
+    pub async fn sign_http_request<B: AsRef<[u8]>>(&self, req: &Request<B>) -> anyhow::Result<SigningInstructions> {
+        let uri = req.uri();
+        let signing_uri = self.signing_uri(uri)?;
+        let headers = req
+            .headers()
+            .iter()
+            .map(|(name, value)| Ok((name.as_str(), std::str::from_utf8(value.as_bytes())?)))
+            .collect::<Result<Vec<_>, std::str::Utf8Error>>()?;
+        let signable = SignableRequest::new(
+            req.method().as_str(),
+            signing_uri.to_string(),
+            headers.into_iter(),
+            SignableBody::Bytes(req.body().as_ref()),
+        )?;
+        let service = match self.legacy_location_prefix {
+            Some(prefix) if uri.path().starts_with(prefix) => "geo",
+            _ => &self.service,
+        };
+        self.sign_for_service(signable, service).await
+    }
+
+    /// Signs an already canonicalized SDK request using the configured service.
     pub async fn sign(&self, req: SignableRequest<'_>) -> anyhow::Result<SigningInstructions> {
+        self.sign_for_service(req, &self.service).await
+    }
+
+    async fn sign_for_service(&self, req: SignableRequest<'_>, service: &str) -> anyhow::Result<SigningInstructions> {
         let identity = self.credentials_provider.resolve_identity().await?;
         debug!(expiry = ?identity.expiration(), "resolved signing identity");
 
@@ -90,7 +114,7 @@ impl ProxySigner {
         let params = v4::SigningParams::builder()
             .identity(&identity)
             .region(&self.region)
-            .name(&self.service)
+            .name(service)
             .time(time)
             .settings(self.signing_settings.clone())
             .build()?
@@ -106,7 +130,7 @@ impl ProxySigner {
 /// Existing `%XX` escapes are kept as escapes rather than double-encoded, and
 /// `/` is copied unchanged so repeated slashes survive. All hex digits are
 /// normalized to uppercase, which is what S3 signs.
-fn canonicalize_s3_path(path: &str) -> Cow<'_, str> {
+fn canonicalize_s3_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut encoded = String::with_capacity(bytes.len());
     let mut index = 0;
@@ -131,7 +155,7 @@ fn canonicalize_s3_path(path: &str) -> Cow<'_, str> {
         }
     }
 
-    Cow::Owned(encoded)
+    encoded
 }
 
 fn is_unreserved(byte: u8) -> bool {
@@ -150,7 +174,6 @@ mod tests {
     use aws_smithy_async::{rt::sleep::TokioSleep, test_util::ManualTimeSource, time::SharedTimeSource};
     use aws_smithy_runtime::client::identity::IdentityCache;
     use aws_smithy_runtime_api::shared::IntoShared;
-    use clap::Parser;
     use std::{
         sync::{
             Arc,
@@ -234,12 +257,8 @@ mod tests {
     }
 
     async fn authorization_with_signer(signer: &ProxySigner, url: &str) -> String {
-        let instructions = signer
-            .sign(
-                SignableRequest::new("GET", url, std::iter::empty::<(&str, &str)>(), SignableBody::Bytes(&[])).unwrap(),
-            )
-            .await
-            .unwrap();
+        let req = Request::get(url).body([]).unwrap();
+        let instructions = signer.sign_http_request(&req).await.unwrap();
         let headers = instructions
             .headers()
             .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
@@ -303,8 +322,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn inferred_email_endpoint_uses_ses_credential_scope() {
+    async fn resolved_test_signer(endpoint: &str, service: Option<&str>) -> ProxySigner {
         let provider = SharedCredentialsProvider::new(Credentials::new(
             "AKIDEXAMPLE",
             "secret",
@@ -314,20 +332,55 @@ mod tests {
         ));
         let aws_config =
             aws_config_with_provider(provider.clone(), ManualTimeSource::new(fixed_time()).into_shared()).await;
-        let config = Config::parse_from([
-            "test",
-            "--forward-to",
-            "https://email.us-east-1.api.aws",
-            "--region",
-            "us-east-1",
-        ]);
+        let config = Config::for_tests(endpoint, service, Some("us-east-1"));
         let config = config.apply_aws_config(&aws_config).await.unwrap();
-        assert_eq!(config.service.as_deref(), Some("ses"));
+        ProxySigner::new(&config, CachedCredentialsProvider::new(&aws_config, provider).unwrap())
+            .with_fixed_time(fixed_time())
+    }
 
-        let signer = ProxySigner::new(&config, CachedCredentialsProvider::new(&aws_config, provider).unwrap())
-            .with_fixed_time(fixed_time());
-        let authorization = authorization_with_signer(&signer, "https://email.us-east-1.api.aws/send").await;
-        assert!(authorization.contains("/us-east-1/ses/aws4_request"), "{authorization}");
+    #[rstest::rstest]
+    #[case("email.us-east-1.api.aws", "ses")]
+    #[case("111122223333.ddb.us-east-1.api.aws", "dynamodb")]
+    #[case("111122223333.streams-ddb-fips.us-east-1.amazonaws.com", "dynamodb")]
+    #[tokio::test]
+    async fn inferred_endpoint_signs_with_service_scope(#[case] host: &str, #[case] service: &str) {
+        let endpoint = format!("https://{host}");
+        let signer = resolved_test_signer(&endpoint, None).await;
+        let authorization = authorization_with_signer(&signer, &endpoint).await;
+        assert!(
+            authorization.contains(&format!("/us-east-1/{service}/aws4_request")),
+            "{authorization}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(
+        "maps",
+        "/maps/v0/maps/test/style-descriptor",
+        "/v2/styles/Standard/descriptor",
+        "geo-maps"
+    )]
+    #[case("places", "/places/v0/indexes/test/search/text", "/v2/search-text", "geo-places")]
+    #[case("routes", "/routes/v0/calculators/test/calculate/route", "/v2/routes", "geo-routes")]
+    #[tokio::test]
+    async fn location_signing_scope_follows_api_version_unless_overridden(
+        #[case] api: &str,
+        #[case] v1_path: &str,
+        #[case] v2_path: &str,
+        #[case] v2_service: &str,
+    ) {
+        let endpoint = format!("https://{api}.geo.us-east-1.amazonaws.com");
+        for service in [None, Some(v2_service), Some("geo")] {
+            let signer = resolved_test_signer(&endpoint, service).await;
+            for (path, inferred) in [(v1_path, "geo"), (v2_path, v2_service)] {
+                let auth = authorization_with_signer(&signer, &format!("{endpoint}{path}")).await;
+                let expected = service.unwrap_or(inferred);
+                assert!(
+                    auth.contains(&format!("/us-east-1/{expected}/aws4_request")),
+                    "{path}: {auth}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -415,17 +468,33 @@ mod tests {
             "https://s3.us-east-1.amazonaws.com/bucket/year%3D2026/file.parquet",
             "https://s3.us-east-1.amazonaws.com/bucket/year%3d2026/file.parquet",
         ] {
-            let uri: http::Uri = url.parse().unwrap();
-            let canonical = signer
-                .canonicalize_path_and_query(uri.path_and_query().unwrap())
-                .unwrap();
-            let canonical_url = format!("https://s3.us-east-1.amazonaws.com{canonical}");
-            assert_eq!(
-                authorization_with_signer(&signer, &canonical_url).await,
-                expected,
-                "{url}"
-            );
+            assert_eq!(authorization_with_signer(&signer, url).await, expected, "{url}");
         }
+    }
+
+    #[rstest::rstest]
+    #[case(
+        "reports-123456789012.op-01234567890123456.s3-outposts.us-east-1.amazonaws.com",
+        "s3-outposts",
+        "935cbec8317090e26c18c4996364d9b630ee51a7680d94ce58910fd1c3467b9a"
+    )]
+    #[case(
+        "my-ap-123456789012.s3-object-lambda.us-east-1.amazonaws.com",
+        "s3-object-lambda",
+        "dcb79edd3bf06d9da4dbd048ae7c3449795513ca6c7d48e9b66e3c468cedaecf"
+    )]
+    #[tokio::test]
+    async fn signs_s3_object_endpoints_with_single_encoding(
+        #[case] host: &str,
+        #[case] service: &str,
+        #[case] signature: &str,
+    ) {
+        let url = format!("https://{host}/a%20b//year=2026");
+        let signer = resolved_test_signer(&url, None).await;
+        let auth = authorization_with_signer(&signer, &url).await;
+        // Fixed-time SigV4 with the canonical path /a%20b//year%3D2026.
+        assert!(auth.contains(&format!("/us-east-1/{service}/aws4_request")), "{auth}");
+        assert!(auth.ends_with(&format!("Signature={signature}")), "{auth}");
     }
 
     #[tokio::test]
