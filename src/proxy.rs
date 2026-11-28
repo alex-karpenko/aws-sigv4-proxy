@@ -1,6 +1,7 @@
 use crate::{
     client::{HttpsClient, create_https_client},
     config::Config,
+    request_id,
     signals::ShutdownReceiver,
     signer::ProxySigner,
 };
@@ -32,7 +33,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, debug_span, error, info, warn};
 
 #[derive(Debug, Clone)]
 pub struct ProxyHandler {
@@ -135,17 +136,37 @@ impl Service<Request<Incoming>> for ProxyHandler {
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         let handler = self.clone();
         let (parts, body) = req.into_parts();
+        let request_id = request_id::from_headers(&parts.headers);
+        let span = debug_span!("request", request_id = %request_id);
 
-        Box::pin(async move {
-            let body = match time::timeout(handler.request_timeout, body.collect()).await {
-                Ok(result) => result?.to_bytes(),
-                Err(_) => {
-                    warn!("Timed out reading request body");
-                    return error_response(StatusCode::REQUEST_TIMEOUT);
+        Box::pin(
+            async move {
+                let response = async {
+                    let body = match time::timeout(handler.request_timeout, body.collect()).await {
+                        Ok(result) => result?.to_bytes(),
+                        Err(_) => {
+                            warn!("Timed out reading request body");
+                            return error_response(StatusCode::REQUEST_TIMEOUT);
+                        }
+                    };
+
+                    match handler.handle(parts, body).await {
+                        Ok(response) => Ok(response),
+                        Err(err) => {
+                            error!(error = ?err, "Failed to handle request");
+                            error_response(StatusCode::INTERNAL_SERVER_ERROR)
+                        }
+                    }
                 }
-            };
-            handler.handle(parts, body).await
-        })
+                .await;
+
+                response.map(|mut response| {
+                    request_id::set_header(&mut response, &request_id);
+                    response
+                })
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -251,6 +272,7 @@ mod tests {
         net::TcpStream,
         sync::{OnceCell, watch},
     };
+    use uuid::Uuid;
 
     async fn init() {
         static INITED: OnceCell<()> = OnceCell::const_new();
@@ -311,6 +333,21 @@ mod tests {
         addr
     }
 
+    fn start_echo_upstream() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+        addr
+    }
+
     async fn start_proxy(config: &Config) -> (watch::Sender<bool>, JoinHandle<anyhow::Result<()>>) {
         let credentials = Credentials::new("test", "test", None, None, "test");
         let provider = Box::new(SharedCredentialsProvider::new(credentials));
@@ -326,6 +363,13 @@ mod tests {
             .unwrap()
             .unwrap();
         String::from_utf8_lossy(&response).into_owned()
+    }
+
+    fn header_value(response: &str, name: &str) -> Option<String> {
+        response.lines().find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        })
     }
 
     pub async fn get_test_local_config(
@@ -415,6 +459,47 @@ mod tests {
 
         let response = read_response(&mut stream).await;
         assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_request_id_is_echoed_in_response() {
+        init().await;
+
+        let upstream_addr = start_echo_upstream();
+        let mut config = get_raw_test_config(
+            format!("http://{upstream_addr}"),
+            Some("s3".to_string()),
+            Some("us-east-1".to_string()),
+        );
+        config.listen_on = free_addr();
+
+        let (_shutdown_tx, handle) = start_proxy(&config).await;
+
+        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: client-request-123\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            header_value(&response, "x-request-id").as_deref(),
+            Some("client-request-123")
+        );
+
+        let mut stream = TcpStream::connect(config.listen_on).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let generated_id = header_value(&response, "x-request-id").expect("request ID header is missing");
+        assert!(Uuid::parse_str(&generated_id).is_ok(), "{generated_id}");
 
         handle.abort();
     }

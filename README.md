@@ -125,6 +125,13 @@ both are in the PEM format.
 
 File with SSL certificate may contain intermediate certificates (chain) as well.
 
+### Request ID
+
+Every request handled by `aws-sigv4-proxy` gets a request ID which is included in its debug log records and returned in
+the `X-Request-Id` response header. To correlate proxy logs with a specific caller request, send the `X-Request-Id`
+header yourself — its value will be reused. Otherwise, a random UUID v4 is generated for the request. The header is
+also forwarded to the upstream service.
+
 ### Helm chart
 
 To add Helm repository:
