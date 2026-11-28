@@ -88,7 +88,7 @@ impl CachedCredentialsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_config::BehaviorVersion;
+    use aws_config::{BehaviorVersion, Region};
     use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::error::CredentialsError};
     use aws_smithy_async::{
         test_util::controlled_time_and_sleep, test_util::tick_advance_sleep::tick_advance_time_and_sleep,
@@ -206,6 +206,7 @@ mod tests {
             std::future::pending::<aws_credential_types::provider::Result>().await
         }));
         let aws_config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
             .credentials_provider(provider.clone())
             .time_source(time_source)
             .sleep_impl(sleep_impl)
