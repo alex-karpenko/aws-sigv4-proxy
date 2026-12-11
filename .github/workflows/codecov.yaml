@@ -30,8 +30,8 @@ jobs:
           RUSTFLAGS: -Cinstrument-coverage
           LLVM_PROFILE_FILE: asw-sigv4-proxy-%p-%m.profraw
         run: |
-          cargo build --offline
-          cargo test --offline --all-targets
+          cargo build
+          cargo test --all-targets
 
       - name: Generate coverage
         run: |

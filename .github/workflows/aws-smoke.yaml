@@ -28,4 +28,4 @@ jobs:
           role-to-assume: ${{ vars.AWS_SMOKE_ROLE_ARN }}
           aws-region: ${{ vars.AWS_SMOKE_REGION }}
       - name: STS and S3 parity checks
-        run: cargo test --offline --features real-aws-tests --test aws_smoke -- --ignored
+        run: cargo test --features real-aws-tests --test aws_smoke -- --ignored
