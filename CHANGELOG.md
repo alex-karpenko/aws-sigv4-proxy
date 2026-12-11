@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-11
+### Details
+#### Fixed
+- Expand AWS service coverage and harden proxy behavior by @alex-karpenko in [#31](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/31)
+- Update vulnerable dependencies by @alex-karpenko in [#32](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/32)
+
 ## [0.2.0] - 2026-11-28
 ### Details
 #### Added
@@ -87,6 +93,7 @@ All notable changes to this project will be documented in this file.
 ## New Contributors
 * @alex-karpenko made their first contribution in [#1](https://github.com/alex-karpenko/aws-sigv4-proxy/pull/1)
 
+[0.2.1]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.2.0..v0.2.1
 [0.2.0]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.13..v0.2.0
 [0.1.13]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.12..v0.1.13
 [0.1.12]: https://github.com/alex-karpenko/aws-sigv4-proxy/compare/v0.1.11..v0.1.12
