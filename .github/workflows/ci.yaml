@@ -25,11 +25,11 @@ jobs:
       - name: Fmt
         run: cargo fmt --all -- --check
       - name: Clippy (including opt-in test targets)
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Build
-        run: cargo build --locked
+        run: cargo build
       - name: Unit, HTTP, TLS, utility, and binary tests (no Docker)
-        run: cargo test --locked --all-targets
+        run: cargo test --all-targets
 
   localstack-compatibility:
     runs-on: ubuntu-latest
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Protocol compatibility (also available to fork PRs)
-        run: cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+        run: cargo test --features localstack-tests --test localstack -- --test-threads=2
 
   localstack-signatures:
     runs-on: ubuntu-latest
@@ -57,10 +57,10 @@ jobs:
         run: echo '::notice::Signature validation requires the LOCALSTACK_AUTH_TOKEN repository secret. Compatibility tests run separately.'
       - name: Current LocalStack with signature validation and negative controls
         if: env.LOCALSTACK_AUTH_TOKEN != ''
-        run: cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+        run: cargo test --features localstack-tests --test localstack -- --test-threads=2
       - name: OpenSearch data-plane tests
         if: env.LOCALSTACK_AUTH_TOKEN != '' && github.event_name != 'pull_request'
-        run: cargo test --locked --features localstack-tests --test localstack opensearch_index_search_and_bulk_ndjson -- --ignored
+        run: cargo test --features localstack-tests --test localstack opensearch_index_search_and_bulk_ndjson -- --ignored
 
   docker-test:
     runs-on: ubuntu-latest

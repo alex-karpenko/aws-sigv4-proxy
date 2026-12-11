@@ -3,9 +3,9 @@
 The default suite needs no Docker, AWS account, or AWS credentials:
 
 ```sh
-cargo test --locked --all-targets
+cargo test --all-targets
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 It covers fixed SigV4 reference vectors, configuration, credential-cache concurrency
@@ -35,7 +35,7 @@ at a file containing only the token (the file is read, never sourced or logged):
 
 ```sh
 LOCALSTACK_AUTH_TOKEN_FILE="$HOME/.aws/.localstack-auth" \
-  cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+  cargo test --features localstack-tests --test localstack -- --test-threads=2
 ```
 
 Keep the token outside the repository. For CI, configure the repository secret
@@ -62,7 +62,7 @@ OpenSearch downloads and starts a search engine. Run its isolated test explicitl
 
 ```sh
 LOCALSTACK_AUTH_TOKEN_FILE="$HOME/.aws/.localstack-auth" \
-  cargo test --locked --features localstack-tests --test localstack \
+  cargo test --features localstack-tests --test localstack \
   opensearch_index_search_and_bulk_ndjson -- --ignored
 ```
 
@@ -73,7 +73,7 @@ For token-free compatibility testing against the last pinned Community version:
 
 ```sh
 LOCALSTACK_IMAGE_TAG=4.14.0 LOCALSTACK_VERIFY_SIGNATURES=0 \
-  cargo test --locked --features localstack-tests --test localstack -- --test-threads=2
+  cargo test --features localstack-tests --test localstack -- --test-threads=2
 ```
 
 This explicitly disables the signature negative controls because that release
@@ -95,7 +95,7 @@ response validation fails. No buckets or IAM roles are created.
 
 ```sh
 AWS_REGION=us-east-1 AWS_PROXY_TEST_BUCKET=my-dedicated-test-bucket \
-  cargo test --locked --features real-aws-tests --test aws_smoke -- --ignored
+  cargo test --features real-aws-tests --test aws_smoke -- --ignored
 ```
 
 Normal AWS credential resolution applies only to this explicit suite.
